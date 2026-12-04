@@ -1542,6 +1542,33 @@ def test_security(sample):
             core.BONJOUR.snapshot = real_snap
             h.close()
 
+        # --- IPv6: some routers pass traffic between Wi-Fi devices only over IPv6
+        check("IPv6 addresses get brackets for adb", core.join_addr("2401:db8::7", 4000) == "[2401:db8::7]:4000" and core.join_addr("192.168.1.7", 4000) == "192.168.1.7:4000")
+        check("addresses split back, IPv6 too", core.split_addr("[2401:db8::7]:4000") == ("2401:db8::7", "4000") and core.split_addr("10.0.0.2:55") == ("10.0.0.2", "55"))
+        check("pair/connect accept IPv6 addresses", bool(core.ADDR_RE.fullmatch("[2401:db8::7]:4000")) and bool(core.ADDR_RE.fullmatch("192.168.1.7:4000")))
+        real_reach = core.reachable
+        try:
+            core.reachable = lambda h, timeout=1.5: ":" in h            # IPv4 blocked, IPv6 answers
+            check("IPv6 is used when only IPv6 gets through", core.best_host(["192.168.1.7", "fe80::1", "2401:db8::7"]) == "2401:db8::7")
+            core.reachable = lambda h, timeout=1.5: True
+            check("IPv4 stays first when it works", core.best_host(["2401:db8::7", "192.168.1.7"]) == "192.168.1.7")
+            core.reachable = lambda h, timeout=1.5: False
+            check("nothing proven: IPv4 as before", core.best_host(["2401:db8::7", "192.168.1.7"]) == "192.168.1.7")
+        finally:
+            core.reachable = real_reach
+        tried = []
+        real = (core.BONJOUR.start, core.BONJOUR.snapshot, core.adb, core.socket.create_connection, core.hardware_serial)
+        core.BONJOUR.start = lambda: None
+        core.BONJOUR.snapshot = lambda: {"pairing": [], "connect": [("adb-REALPHONE1-x", "[2401:db8::7]:4100"), ("evil", "[2401:db8::66]:4000")]}
+        core.adb = lambda *a, **k: (tried.append(a[1]) or (0, f"connected to {a[1]}", "")) if a[0] == "connect" else (0, "", "")
+        core.socket.create_connection = lambda *a, **k: Sock()
+        core.hardware_serial = lambda serial: "REALPHONE1"
+        try:
+            ok6 = core.reconnect_wifi(["192.168.1.7", "2401:db8::7"], "REALPHONE1")
+            check("reconnect works over IPv6 and skips other devices", ok6 and tried == ["[2401:db8::7]:4100"], tried)
+        finally:
+            core.BONJOUR.start, core.BONJOUR.snapshot, core.adb, core.socket.create_connection, core.hardware_serial = real
+
         # --- saved files
         target = work / "settings.json"
         target.write_text("{}")

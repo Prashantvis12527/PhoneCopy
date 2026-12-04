@@ -2276,7 +2276,7 @@ class WifiSheet(tk.Frame):
     panes sit on top of each other and only one is raised at a time for the same reason.
     """
 
-    IP_RE = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
+    IP_RE = re.compile(r"\d{1,3}(\.\d{1,3}){3}|\[?[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}\]?")   # IPv4 or IPv6
     QR_PX = 246
 
     def __init__(self, app):
@@ -2508,7 +2508,7 @@ class WifiSheet(tk.Frame):
     def _address(self):
         ip, port = self.ip.text.strip(), self.port.text.strip()
         if self.IP_RE.fullmatch(ip) and port.isdigit() and 2 <= len(port) <= 5:
-            return f"{ip}:{port}"
+            return core.join_addr(ip, port)
         return ""
 
     def _refresh_tips(self):
@@ -2564,7 +2564,7 @@ class WifiSheet(tk.Frame):
                 if pairing:
                     self.found_before = True
                     name, addr = pairing[0]
-                    host, port = addr.rsplit(":", 1)
+                    host, port = core.split_addr(addr)
                     if (self.ip.text, self.port.text) != (host, port):
                         self.ip.set_text(host, notify=False)
                         self.port.set_text(port, notify=False)
@@ -2604,7 +2604,7 @@ class WifiSheet(tk.Frame):
             port = self.cport.text.strip()
             if not (port.isdigit() and 2 <= len(port) <= 5):
                 return self._say("Type the connection port (the number after the colon).", "danger")
-            return self._connect(f"{self.pair_ip}:{port}")
+            return self._connect(core.join_addr(self.pair_ip, port))
         code = self.code.text.replace(" ", "")
         if not re.fullmatch(r"\d{6}", code):
             return self._say("Type the 6-digit pairing code from the phone first.", "danger")
@@ -2618,7 +2618,10 @@ class WifiSheet(tk.Frame):
         gen = self.gen
         self.go.configure(state="disabled")
         self._say("Pairing… keep the phone screen on.")
-        ip = address.rsplit(":", 1)[0]
+        ip = core.split_addr(address)[0]
+        snap = core.BONJOUR.snapshot()
+        pair_name = next((n for n, a in snap["pairing"] if a == address), None)
+        phone_hosts = {h.lower() for h in (core.BONJOUR.hosts_of(pair_name) if pair_name else [])} | {ip.lower()}
 
         def work():
             ok, message = core.wifi_pair(address, secret, any_secret)
@@ -2629,8 +2632,9 @@ class WifiSheet(tk.Frame):
                 online = core.wireless_phone()
                 if online:
                     return {"state": "ok", "model": online[1], "ip": ip}
-                for _name, addr in core.BONJOUR.snapshot()["connect"]:
-                    if addr.rsplit(":", 1)[0] == ip and core.wifi_connect(addr)[0]:
+                for name, addr in core.BONJOUR.snapshot()["connect"]:
+                    hosts = {h.lower() for h in core.BONJOUR.hosts_of(name)} | {core.split_addr(addr)[0].lower()}
+                    if hosts & phone_hosts and core.wifi_connect(addr)[0]:
                         online = core.wifi_wait_online(5)
                         if online:
                             return {"state": "ok", "model": online[1], "ip": ip}
@@ -2644,7 +2648,7 @@ class WifiSheet(tk.Frame):
         gen = self.gen
         self.go.configure(state="disabled")
         self._say("Connecting…")
-        ip = address.rsplit(":", 1)[0]
+        ip = core.split_addr(address)[0]
 
         def work():
             ok, message = core.wifi_connect(address)
@@ -3247,12 +3251,14 @@ class App:
                                    "hw": side.hw_serial}
                 side.last_ip = self._wifi_hint["ip"]
 
-                def got_ip(ip, _err):
-                    if ip and self._wifi_hint:
-                        side.last_ip = self._wifi_hint["ip"] = ip
-                        self.settings["wifi_ip"] = ip
+                def got_ips(ips, _err):
+                    if ips and self._wifi_hint:
+                        side.last_ips = ips
+                        side.last_ip = ips[0]
+                        self._wifi_hint["ip"] = ips               # IPv4 and IPv6: either may be the one that works
+                        self.settings["wifi_ip"] = ips[0]
                         save_json(core.SETTINGS_FILE, self.settings)
-                self.run_bg(lambda: core.phone_wifi_ip(serial), got_ip)
+                self.run_bg(lambda: core.phone_wifi_ips(serial), got_ips)
                 if back and not self.wifi.visible:
                     core.BONJOUR.stop()            # only needed while looking for the phone
             else:

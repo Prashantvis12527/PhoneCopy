@@ -231,6 +231,53 @@ def friendly_error(text, fallback="Something went wrong."):
 CONNECTION_LOST = "The connection to the phone was lost."
 
 
+ADDR_RE = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[\w.\-]+):\d{2,5}")
+
+
+def join_addr(host, port):
+    """"192.168.1.7:4000", or "[2401:…:7e87]:4000" for an IPv6 address (the form adb understands)."""
+    host = str(host).strip("[]")
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def split_addr(addr):
+    """(host, port) from "1.2.3.4:5555" or "[v6]:5555"; the host comes back without brackets."""
+    host, _, port = str(addr).rpartition(":")
+    return host.strip("[]"), port
+
+
+def reachable(host, timeout=1.5):
+    """Can this Mac reach `host` at all? Asks a closed port, so no service on the phone is touched (poking the
+    pairing port could end the phone's pairing screen): "refused" means the host answered."""
+    fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((host, 9))
+        return True
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def best_host(hosts):
+    """From one phone's addresses, the one to use. IPv4 unless it can't be reached and an IPv6 one can: some
+    home routers pass Wi-Fi traffic between devices only over IPv6. Link-local (fe80::) addresses are skipped."""
+    v4 = [h for h in hosts if ":" not in h]
+    v6 = [h for h in hosts if ":" in h and not h.lower().startswith("fe80")]
+    if not v6:
+        return v4[0] if v4 else None
+    if v4 and reachable(v4[0]):
+        return v4[0]
+    for h in v6:
+        if reachable(h):
+            return h
+    return v4[0] if v4 else v6[0]
+
+
 def hardware_serial(serial):
     """The phone's own serial number (ro.serialno), used to make sure a reconnected phone is the same one."""
     rc, out, _ = adb("shell", "getprop ro.serialno", serial=serial, timeout=8)
@@ -238,7 +285,7 @@ def hardware_serial(serial):
     return value if rc == 0 and re.fullmatch(r"[\w.\-]{4,64}", value or "") else ""
 
 
-def reconnect_wifi(last_ip="", expected_serial=""):
+def reconnect_wifi(last_ip="", expected_serial=""):  # last_ip: one address or a list of the phone's addresses
     """Try to reach a paired phone over Wi-Fi again. The phone announces its current address on the network
     (the port changes every time Wireless debugging restarts), so the announcements are tried first, those
     from `last_ip` before others. Only addresses that answer are handed to adb, so adb never hangs on a
@@ -248,15 +295,21 @@ def reconnect_wifi(last_ip="", expected_serial=""):
     must not be taken for the phone), and when its serial number is known, a phone that answers with a
     different one is disconnected again at once."""
     BONJOUR.start()
-    addrs = [a for _n, a in BONJOUR.snapshot()["connect"]]
+    known = {h.lower() for h in ([last_ip] if isinstance(last_ip, str) else list(last_ip)) if h}
+    found = BONJOUR.snapshot()["connect"]
     rc, out, _ = adb("mdns", "services", timeout=6)
     if rc == 0:
-        addrs += re.findall(r"_adb-tls-connect\._tcp\.?\s+(\d+\.\d+\.\d+\.\d+:\d+)", out)
-    ordered = sorted(dict.fromkeys(addrs), key=lambda a: a.rsplit(":", 1)[0] != last_ip)
-    if last_ip:
-        ordered = [a for a in ordered if a.rsplit(":", 1)[0] == last_ip]
+        found += [("", a) for a in re.findall(r"_adb-tls-connect\._tcp\.?\s+(\d+\.\d+\.\d+\.\d+:\d+)", out)]
+    ordered = []
+    for name, addr in found:
+        host = split_addr(addr)[0].lower()
+        mine = host in known or bool(expected_serial and expected_serial in name)
+        if known and not mine:
+            continue                  # another device announcing itself is never taken for the phone
+        if addr not in ordered:
+            ordered.append(addr)
     for addr in ordered:
-        ip, port = addr.rsplit(":", 1)
+        ip, port = split_addr(addr)
         try:
             socket.create_connection((ip, int(port)), timeout=1.5).close()
         except OSError:
@@ -275,7 +328,7 @@ def wait_for_phone(phone, cancel, limit=600.0, every=3.0):
     """After the link dropped, wait for the same phone to be ready again (by cable or Wi-Fi), reconnecting
     over Wi-Fi meanwhile. Sets `phone.serial` and returns True when it is back."""
     end = time.monotonic() + limit
-    model, last_ip = phone.model, getattr(phone, "last_ip", "")
+    model, last_ip = phone.model, getattr(phone, "last_ips", None) or getattr(phone, "last_ip", "")
     hw = getattr(phone, "hw_serial", "")
     while not cancel.is_set() and time.monotonic() < end:
         try:
@@ -617,6 +670,16 @@ def phone_wifi_ip(serial):
     return m.group(1) if m else ""
 
 
+def phone_wifi_ips(serial):
+    """All Wi-Fi addresses of a reachable phone: IPv4 first, then its global IPv6 ones."""
+    if not serial:
+        return []
+    rc, out, _ = adb("shell", "ip addr show wlan0", serial=serial, timeout=8)
+    v4 = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out or "")
+    v6 = [a for a in re.findall(r"inet6 ([0-9a-fA-F:]+)/\d+ scope global", out or "")]
+    return v4 + v6
+
+
 def suggest_ips(serial=None, last=""):
     """Likely phone addresses, best first: [(address, why)]. Saves typing the long number."""
     found = []
@@ -645,6 +708,7 @@ class Bonjour:
     def __init__(self):
         self.lock = threading.Lock()
         self.found = {"pairing": {}, "connect": {}}   # kind -> {instance name: "ip:port"}
+        self.hosts = {}                                # instance name -> every address it resolved to
         self.procs = []
         self.running = False
 
@@ -704,6 +768,7 @@ class Bonjour:
         with self.lock:
             procs, self.procs = self.procs, []
             self.found = {"pairing": {}, "connect": {}}
+            self.hosts = {}
         for proc in procs:
             self._kill(proc)
 
@@ -737,17 +802,27 @@ class Bonjour:
                 host, port = m.groups()
                 for _ in range(6):
                     try:
-                        ip = socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+                        infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
                     except OSError:
+                        time.sleep(0.4)
+                        continue
+                    hosts = list(dict.fromkeys(i[4][0].split("%")[0] for i in infos))
+                    ip = best_host(hosts)
+                    if ip is None:
                         time.sleep(0.4)
                         continue
                     with self.lock:
                         if self.running:
-                            self.found[kind][name] = f"{ip}:{port}"
+                            self.found[kind][name] = join_addr(ip, port)
+                            self.hosts[name] = hosts
                     break
                 break
         finally:
             self._kill(proc)
+
+    def hosts_of(self, name):
+        with self.lock:
+            return list(self.hosts.get(name, []))
 
     def snapshot(self):
         """What is announced right now: {'pairing': [(name, 'ip:port')], 'connect': [...]}"""
@@ -798,7 +873,7 @@ def restart_adb():
 def wifi_pair(address, secret, any_secret=False):
     """Pair this Mac with the phone. `secret` is the 6-digit code, or the QR password. Returns (ok, message)."""
     address, secret = address.strip(), secret.strip()
-    if not re.fullmatch(r"[\w.\-]+:\d{2,5}", address):
+    if not ADDR_RE.fullmatch(address):
         return False, "The address should look like 192.168.1.20:37215 — copy it from the pairing screen on the phone."
     if not any_secret and not re.fullmatch(r"\d{6}", secret):
         return False, "The pairing code is 6 digits. Copy it from the pairing screen on the phone."
@@ -816,7 +891,7 @@ def wifi_pair(address, secret, any_secret=False):
 def wifi_connect(address):
     """Connect to a paired phone. Returns (ok, message)."""
     address = address.strip()
-    if not re.fullmatch(r"[\w.\-]+:\d{2,5}", address):
+    if not ADDR_RE.fullmatch(address):
         return False, "The address should look like 192.168.1.20:41234."
     text = ""
     for attempt in (1, 2):
@@ -1305,6 +1380,7 @@ class PhoneSide:
         self.model = ""
         self.last_ip = ""          # the phone's Wi-Fi address, used to find it again after the link drops
         self.hw_serial = ""        # its serial number, to be sure a reconnected phone is the same one
+        self.last_ips = []         # all its Wi-Fi addresses (IPv4 and IPv6)
 
     def ready(self):
         return bool(self.serial)
