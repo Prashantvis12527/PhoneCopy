@@ -19,7 +19,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 NAME = "Phone Copy"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 BUNDLE_ID = "com.phonecopy.app"
 DIST = os.path.join(ROOT, "dist")
 WORK = os.path.join(ROOT, "build")

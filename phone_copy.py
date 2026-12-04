@@ -819,6 +819,11 @@ class Thumbs:
         self.app = app
         self.dir = Path.home() / "Library" / "Caches" / "com.phonecopy.app" / "thumbs"
         self.dir.mkdir(parents=True, exist_ok=True)
+        for d in (self.dir, self.dir.parent):            # pictures of your photos: for your eyes only
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
         self.mem = {}                       # key -> PhotoImage
         self.failed = set()
         self.waiting = []                   # newest last
@@ -1423,7 +1428,7 @@ class VideoPlayer:
         w, h = self.size
         vf = (f"fps={self.fps:.3f},scale={w}:{h}:force_original_aspect_ratio=decrease,"
               f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black")
-        cmd = [FFMPEG, "-v", "error", "-nostdin", "-ss", f"{self.start_pos:.3f}", "-i", self.path,
+        cmd = [FFMPEG, "-v", "error", "-nostdin", "-ss", f"{self.start_pos:.3f}", *core.ff_input(self.path), "-i", self.path,
                "-an", "-sn", "-dn", "-vf", vf, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
         try:
             self.procv = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -1460,7 +1465,7 @@ class VideoPlayer:
         if not self._audio_wanted():
             return
         cmd = [FFPLAY, "-nodisp", "-autoexit", "-loglevel", "quiet", "-vn", "-ss", f"{pos:.3f}",
-               "-volume", str(int(self.vol.get())), self.path]
+               "-volume", str(int(self.vol.get())), *core.ff_input(self.path), self.path]
         try:
             self.proca = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                           stderr=subprocess.DEVNULL)
@@ -2781,7 +2786,13 @@ class App:
         self._job_after = None
         self._card_reset = None
         self.queue = queue.Queue()
-        self.cache = Path(tempfile.mkdtemp(prefix="phonecopy-cache-"))
+        self.cache = Path(tempfile.mkdtemp(prefix="phonecopy-cache-"))       # private to this user (0700)
+        for f in (core.SETTINGS_FILE, core.HISTORY_FILE):   # older versions saved these readable by everyone
+            try:
+                if f.exists():
+                    os.chmod(f, 0o600)
+            except OSError:
+                pass
         self.thumbs = Thumbs(self)
         self.show_preview = tk.BooleanVar(value=self.settings.get("preview", True))
         self.phone_state = "unknown"
@@ -3174,7 +3185,7 @@ class App:
                 now = time.monotonic()
                 if now >= hint.get("next", 0):
                     hint["next"] = now + (4 if now - hint["lost"] < 120 else 15)
-                    if core.reconnect_wifi(hint["ip"]):
+                    if core.reconnect_wifi(hint["ip"], hint.get("hw", "")):
                         found = detect_phone()
             return found
 
@@ -3206,8 +3217,20 @@ class App:
             self.chip.set(f"{model}  ·  " + ("Connected over Wi-Fi" if wifi else "Connected by USB"), "success")
             back = self._reconnecting()
             self.set_status(f"Reconnected to {model} over Wi-Fi." if back and wifi else f"{model} connected.")
+            if back and self._wifi_hint and self._wifi_hint.get("hw"):
+                side.hw_serial = self._wifi_hint["hw"]
+            else:
+                side.hw_serial = ""
+
+            def got_hw(hw, _err):
+                if hw and side.serial == serial:
+                    side.hw_serial = hw
+                    if self._wifi_hint:
+                        self._wifi_hint["hw"] = hw
+            self.run_bg(lambda: core.hardware_serial(serial), got_hw)
             if wifi:
-                self._wifi_hint = {"model": model, "ip": side.last_ip or self.settings.get("wifi_ip", ""), "lost": None}
+                self._wifi_hint = {"model": model, "ip": side.last_ip or self.settings.get("wifi_ip", ""), "lost": None,
+                                   "hw": side.hw_serial}
                 side.last_ip = self._wifi_hint["ip"]
 
                 def got_ip(ip, _err):
@@ -3641,6 +3664,8 @@ class App:
         """Return a path on this Mac for the entry. Phone files are pulled into a temporary cache."""
         if key == "mac":
             return entry["path"]
+        if not core.name_ok(entry["name"]):
+            raise RuntimeError("this file name can't be used safely on the Mac")
         side = self.sides["phone"]
         digest = hashlib.sha1(f"{side.serial}|{entry['path']}|{entry['size']}|{entry['mtime']}".encode()).hexdigest()[:16]
         folder = self.cache / "phone" / digest
@@ -3654,7 +3679,8 @@ class App:
         rc, out, err = adb("pull", entry["path"], str(target), serial=side.serial, timeout=900)
         if rc != 0:
             shutil.rmtree(folder, ignore_errors=True)
-            raise RuntimeError((err or out).strip() or "Could not read the file from the phone")
+            raise RuntimeError(core.friendly_error(err or out, "Could not read the file from the phone"))
+        core.quarantine(str(target))                     # from outside this Mac, like a download
         return str(target)
 
     def stream_url(self, entry):
@@ -3681,6 +3707,12 @@ class App:
         def done(path, error):
             if error or not path:
                 return self.set_status(f"Couldn't open {entry['name']}: {error}", error=True)
+            if key == "phone" and (core.is_runnable(entry["name"]) or os.path.isdir(path)):
+                # an app, script or shortcut from the phone could run code on this Mac: never start it from
+                # here; show it in Finder, where macOS checks it (it is quarantined like a download)
+                subprocess.Popen(["open", "-R", path])
+                return self.set_status(f"“{entry['name']}” can run code, so it was shown in Finder instead of "
+                                       "being opened. Only open it if you trust where it came from.", error=True)
             subprocess.Popen(["open", path])
             self.set_status(f"Opened {entry['name']}" + (" (temporary copy from the phone)" if key == "phone" else ""))
         self.run_bg(lambda: self.local_copy(key, entry, force=True), done)
@@ -4125,13 +4157,14 @@ class App:
         try:
             with open(path, "w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
+                cell = csv_cell
                 w.writerow(["Date", "Time", "Name", "Result", "Direction", "Size (bytes)", "From", "To", "Details"])
                 for h in self.history:
                     date, _, clock = (h.get("time") or "").partition(" ")
                     status, tone = self._hist_status(h)
-                    w.writerow([date, clock, h["item"], status, h.get("direction", ""), h.get("size") or "",
-                                h.get("from", ""), h.get("to", ""),
-                                (h.get("result") or "").lstrip("✓✕↷ ") if tone == "fail" else ""])
+                    w.writerow([cell(date), cell(clock), cell(h["item"]), status, cell(h.get("direction", "")),
+                                h.get("size") or "", cell(h.get("from", "")), cell(h.get("to", "")),
+                                cell((h.get("result") or "").lstrip("✓✕↷ ")) if tone == "fail" else ""])
         except OSError as exc:
             return messagebox.showerror("Could not export", str(exc), parent=self.hist_win)
         self.set_status(f"Exported {len(self.history)} transfers to {short_path(path, 2)}.")
@@ -4252,6 +4285,13 @@ class App:
             save_json(core.HISTORY_FILE, self.history)
             self._show_history()
             self.set_status("History cleared.")
+
+
+def csv_cell(value):
+    """A spreadsheet cell that is always shown as text: a file named "=HYPERLINK(…)" or "+cmd…" must not
+    become a formula when the exported history is opened in Excel or Numbers."""
+    text = str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
 def check_tools():

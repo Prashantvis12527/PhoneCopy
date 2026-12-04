@@ -1339,6 +1339,203 @@ def test_views(sample):
         h.close()
 
 
+def test_security(sample):
+    section("Security: phone paths, local server, quarantine, ffmpeg, Wi-Fi reconnect, saved files")
+    import http.client
+    import stat as _stat
+    import threading as th
+    work = Path(tempfile.mkdtemp(prefix="pc-sec-"))
+    try:
+        # --- paths and names from the phone
+        ok = core.phone_path_ok
+        check("normal phone paths are allowed", ok("/sdcard/DCIM/a.jpg") and ok("/storage/emulated/0/Download/x"))
+        check("relative paths are refused", not ok("storage") and not ok("sdcard") and not ok(""))
+        check("top folders are protected", not any(ok(p) for p in ("/", "/sdcard", "/storage", "/storage/emulated/0",
+                                                                   "/data", "/sdcard/Android", "/storage/1A2B-3C4D")))
+        check("'..' can't climb out", not ok("/sdcard/DCIM/../../data") and not ok("/sdcard/./x"))
+        check("file names must stay in their folder", core.name_ok("a.jpg") and not any(core.name_ok(n) for n in ("..", ".", "a/b", "")))
+
+        class FakePhone(core.PhoneSide):
+            def __init__(self, out=""):
+                super().__init__()
+                self.serial, self.out, self.cmds = "x", out, []
+            def shell(self, command, timeout=120, cancel=None, job=None):
+                self.cmds.append(command)
+                return 0, self.out, ""
+        evil = ("regular file|5|1700000000|/sdcard/Music/song.mp3\n"
+                "regular file|9|1700000000|/sdcard/Music/a\n"           # a name with a line break in it ...
+                "directory|0|0|storage\n"                                 # ... fakes this line: a relative path
+                "directory|0|0|/data\n")
+        ph = FakePhone(evil)
+        res, _ = ph.search("/sdcard/Music", "a", hidden=True)
+        check("search ignores lines faked by a file name", [e["path"] for e in res] == ["/sdcard/Music/song.mp3", "/sdcard/Music/a"],
+              [e["path"] for e in res])
+        ph = FakePhone()
+        errs = ph.delete(["storage", "/sdcard", "/storage/emulated/0", "/sdcard/Download/old.zip"])
+        check("delete refuses relative and protected paths", len(errs) == 3 and ph.cmds == ["rm -rf /sdcard/Download/old.zip"], (errs, ph.cmds))
+        for bad in ("../x", "a/b", ".."):
+            try:
+                ph.rename("/sdcard/Download/a.txt", bad)
+                refused = False
+            except RuntimeError:
+                refused = True
+            check(f"rename refuses the name {bad!r}", refused)
+        try:
+            ph.rename("/sdcard", "x")
+            refused = False
+        except RuntimeError:
+            refused = True
+        check("a protected folder can't be renamed", refused)
+        ph.cmds.clear()
+        core._clean_up(ph, "storage")
+        check("clean-up never deletes a relative path", ph.cmds == [])
+
+        # --- the local streaming server
+        srv = core.PhoneStream()
+        try:
+            url = srv.url("serial", "/sdcard/DCIM/v.mp4", 1000)
+            token = url.split("/")[3]
+            def head(path, host=None, extra=None):
+                c = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+                hdrs = {"Host": host or f"127.0.0.1:{srv.port}"}
+                hdrs.update(extra or {})
+                c.request("HEAD", path, headers=hdrs)
+                r = c.getresponse()
+                c.close()
+                return r.status
+            check("the player's own request is served", head(f"/{token}/v.mp4") == 200)
+            check("the address is random, not derived from the file", len(token) >= 30 and token != core.hashlib.sha1(b"serial|/sdcard/DCIM/v.mp4|1000").hexdigest()[:16])
+            old = core.hashlib.sha1(b"serial|/sdcard/DCIM/v.mp4|1000").hexdigest()[:16]
+            check("a guessed address gets nothing", head(f"/{old}/v.mp4") == 404)
+            check("a web page using DNS rebinding gets nothing", head(f"/{token}/v.mp4", host=f"evil.example:{srv.port}") == 404)
+            check("browser requests (with an Origin) get nothing", head(f"/{token}/v.mp4", extra={"Origin": "https://evil.example"}) == 404)
+            check("a backwards byte range is refused", head(f"/{token}/v.mp4", extra={"Range": "bytes=500-100"}) == 416)
+            check("same file, same address within a session", srv.url("serial", "/sdcard/DCIM/v.mp4", 1000) == url)
+        finally:
+            srv.close()
+
+        # --- files from the phone are quarantined; runnable ones are not opened
+        f = work / "photo.jpg"
+        f.write_bytes(b"x")
+        d = work / "Folder"
+        (d / "inner").mkdir(parents=True)
+        (d / "inner" / "run.command").write_text("echo hi")
+        core.quarantine(str(f))
+        core.quarantine(str(d))
+        q = lambda p: subprocess.run(["xattr", "-p", "com.apple.quarantine", str(p)], capture_output=True, text=True).stdout
+        check("a copied file is quarantined like a download", "Phone Copy" in q(f), q(f))
+        check("everything inside a copied folder is quarantined", "Phone Copy" in q(d / "inner" / "run.command"))
+        mac = core.MacSide()
+        class Src(FakePhone):
+            key = "phone"
+            def names(self, folder): return set()
+            def size_of(self, path): return 3
+        real = core.copy_one, core._watch_item, core._guard_link
+        def fake_copy(src, dst, item, target, cancel, job=None):
+            Path(target).write_text("abc")
+            return True, ""
+        core.copy_one, core._watch_item, core._guard_link = fake_copy, (lambda *a: None), (lambda *a: None)
+        try:
+            out = work / "dest"
+            out.mkdir()
+            res = core.copy_items(Src(), mac, [{"name": "clip.mp4", "path": "/sdcard/clip.mp4", "is_dir": False, "size": 3}],
+                                  str(out), th.Event(), lambda *a: None)
+            check("phone -> Mac copies are quarantined", res[0]["ok"] and "Phone Copy" in q(out / "clip.mp4"))
+            res = core.copy_items(Src(), mac, [{"name": "..", "path": "/sdcard/x", "is_dir": False, "size": 3}],
+                                  str(out), th.Event(), lambda *a: None)
+            check("a name that would leave the folder is not copied", not res[0]["ok"] and not (work / "x").exists())
+        finally:
+            core.copy_one, core._watch_item, core._guard_link = real
+        check("scripts and apps count as runnable", core.is_runnable("a.command") and core.is_runnable("X.app") and not core.is_runnable("a.jpg"))
+
+        h = Harness("light", sample)
+        try:
+            app = h.app
+            app.root.after_cancel(app._poll_job)
+            opened = []
+            real_popen, real_local = h.pc.subprocess.Popen, app.local_copy
+            h.pc.subprocess.Popen = lambda args, **k: opened.append(args)
+            app.local_copy = lambda key, entry, force=False: str(d / "inner" / "run.command")
+            try:
+                app.open_file("phone", {"name": "run.command", "path": "/sdcard/run.command", "size": 7, "mtime": 0})
+                h.pump(2, lambda: opened)
+            finally:
+                h.pc.subprocess.Popen, app.local_copy = real_popen, real_local
+            check("a script from the phone is shown in Finder, not run", opened and opened[0][:2] == ["open", "-R"], opened)
+            check("the thumbnail cache is private", _stat.S_IMODE(os.stat(app.thumbs.dir).st_mode) == 0o700)
+        finally:
+            h.close()
+
+        # --- ffmpeg can't be steered by a booby-trapped file
+        if core.FFMPEG:
+            secret = work / "secret.txt"
+            secret.write_text("private")
+            trap = work / "holiday.m3u8"           # a playlist: ffmpeg would open the files and addresses it names
+            trap.write_text(f"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nfile://{secret}\n#EXTINF:1,\nhttp://127.0.0.1:9/x.ts\n#EXT-X-ENDLIST\n")
+            rc, _o, err = core.run([core.FFMPEG, "-v", "error", *core.ff_input(str(trap)), "-i", str(trap), "-f", "null", "-"], timeout=30)
+            check("a playlist that names other files is refused", rc != 0 and "format not on whitelist" in err.lower(), err[:120])
+            check("local files may only read local files", core.ff_input("/x.mp4")[:2] == ["-protocol_whitelist", "file,pipe"])
+            check("phone streams may only reach the local server", core.ff_input("http://127.0.0.1:5/t/x")[:2] == ["-protocol_whitelist", "http,tcp"])
+            png = work / "t.png"
+            vid = work / "ok.mp4"
+            subprocess.run([core.FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=10", "-t", "1",
+                            "-pix_fmt", "yuv420p", str(vid)], check=True)
+            check("real videos still make thumbnails", core.grid_thumbnail(str(vid), "video", str(png), 64) == str(png))
+            check("real videos can still be read", (core.probe_video(str(vid)) or {}).get("duration", 0) > 0.5)
+
+        # --- Wi-Fi reconnect only takes the same phone
+        tried, disconnected = [], []
+        real = (core.BONJOUR.start, core.BONJOUR.snapshot, core.adb, core.socket.create_connection, core.hardware_serial)
+        class Sock:
+            def close(self): pass
+        core.BONJOUR.start = lambda: None
+        core.BONJOUR.snapshot = lambda: {"pairing": [], "connect": [("evil", "192.168.1.66:4000"), ("phone", "192.168.1.15:4100")]}
+        def fake_adb(*args, **k):
+            if args[0] == "connect":
+                tried.append(args[1])
+                return 0, f"connected to {args[1]}", ""
+            if args[0] == "disconnect":
+                disconnected.append(args[1])
+            return 0, "", ""
+        core.adb = fake_adb
+        core.socket.create_connection = lambda *a, **k: Sock()
+        try:
+            core.hardware_serial = lambda serial: "REALPHONE1"
+            core.reconnect_wifi("192.168.1.15", "REALPHONE1")
+            check("only the phone's last address is tried", tried == ["192.168.1.15:4100"], tried)
+            tried.clear()
+            core.hardware_serial = lambda serial: "SOMEONEELSE"
+            got = core.reconnect_wifi("192.168.1.15", "REALPHONE1")
+            check("a device with another serial number is disconnected", not got and disconnected == ["192.168.1.15:4100"], (got, disconnected))
+        finally:
+            core.BONJOUR.start, core.BONJOUR.snapshot, core.adb, core.socket.create_connection, core.hardware_serial = real
+        real = core.list_devices, core.hardware_serial, core.link_ok, core.reconnect_wifi
+        core.list_devices = lambda: [("10.0.0.9:5555", "RMX3741", "device")]
+        core.hardware_serial = lambda serial: "IMPOSTOR"
+        core.link_ok = lambda serial: True
+        core.reconnect_wifi = lambda *a: False
+        try:
+            phone = core.PhoneSide()
+            phone.model, phone.hw_serial = "RMX3741", "REALPHONE1"
+            back = core.wait_for_phone(phone, th.Event(), limit=1.0, every=0.2)
+            check("a copy never carries on to a look-alike phone", not back and phone.serial is None)
+        finally:
+            core.list_devices, core.hardware_serial, core.link_ok, core.reconnect_wifi = real
+
+        # --- saved files
+        target = work / "settings.json"
+        target.write_text("{}")
+        os.chmod(target, 0o644)
+        core.save_json(target, {"a": 1})
+        check("settings and history are readable only by you", _stat.S_IMODE(os.stat(target).st_mode) == 0o600)
+        check("saving leaves no temporary file behind", not (work / "settings.json.tmp").exists() and core.load_json(target, {}) == {"a": 1})
+        import phone_copy as pc
+        check("CSV export can't smuggle formulas", pc.csv_cell("=HYPERLINK(\"x\")") == "'=HYPERLINK(\"x\")" and pc.csv_cell("+1") == "'+1"
+              and pc.csv_cell("photo.jpg") == "photo.jpg")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def test_reconnect(sample):
     section("Phone link drops: clear messages, frozen adb, waiting and copying again")
     import subprocess as sp
@@ -1505,6 +1702,8 @@ def main():
             test_conflicts(sample)
         if run("views"):
             test_views(sample)
+        if run("security"):
+            test_security(sample)
         if run("reconnect"):
             test_reconnect(sample)
         if run("video"):

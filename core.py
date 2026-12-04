@@ -70,6 +70,8 @@ CACHE_LIMIT_BYTES = 400 * 1024 * 1024
 DATE_FMT = "%d %b %Y  %H:%M"
 
 # One line of toybox `ls -la` output
+STAT_TYPES = {"regular file", "regular empty file", "directory", "symbolic link", "fifo", "socket",
+              "character special file", "block special file"}     # what `stat -c %F` prints on Android
 LS_RE = re.compile(
     r"^([-dlbcps])[-rwxsStT]{9}[@+.]?\s+\d+\s+\S+\s+\S+\s+"
     r"(?:(\d+)\s+)?"
@@ -229,17 +231,30 @@ def friendly_error(text, fallback="Something went wrong."):
 CONNECTION_LOST = "The connection to the phone was lost."
 
 
-def reconnect_wifi(last_ip=""):
+def hardware_serial(serial):
+    """The phone's own serial number (ro.serialno), used to make sure a reconnected phone is the same one."""
+    rc, out, _ = adb("shell", "getprop ro.serialno", serial=serial, timeout=8)
+    value = out.strip()
+    return value if rc == 0 and re.fullmatch(r"[\w.\-]{4,64}", value or "") else ""
+
+
+def reconnect_wifi(last_ip="", expected_serial=""):
     """Try to reach a paired phone over Wi-Fi again. The phone announces its current address on the network
     (the port changes every time Wireless debugging restarts), so the announcements are tried first, those
     from `last_ip` before others. Only addresses that answer are handed to adb, so adb never hangs on a
-    stale one. Returns True when a phone was connected."""
+    stale one. Returns True when a phone was connected.
+
+    Safety on shared networks: only the phone's last address is tried (another device announcing itself
+    must not be taken for the phone), and when its serial number is known, a phone that answers with a
+    different one is disconnected again at once."""
     BONJOUR.start()
     addrs = [a for _n, a in BONJOUR.snapshot()["connect"]]
     rc, out, _ = adb("mdns", "services", timeout=6)
     if rc == 0:
         addrs += re.findall(r"_adb-tls-connect\._tcp\.?\s+(\d+\.\d+\.\d+\.\d+:\d+)", out)
     ordered = sorted(dict.fromkeys(addrs), key=lambda a: a.rsplit(":", 1)[0] != last_ip)
+    if last_ip:
+        ordered = [a for a in ordered if a.rsplit(":", 1)[0] == last_ip]
     for addr in ordered:
         ip, port = addr.rsplit(":", 1)
         try:
@@ -249,6 +264,9 @@ def reconnect_wifi(last_ip=""):
         rc, out, err = adb("connect", addr, timeout=10)
         text = out + err
         if "connected to" in text and "failed" not in text and "cannot" not in text:
+            if expected_serial and hardware_serial(addr) != expected_serial:
+                adb("disconnect", addr, timeout=10)      # someone else's device: never use it
+                continue
             return True
     return False
 
@@ -258,6 +276,7 @@ def wait_for_phone(phone, cancel, limit=600.0, every=3.0):
     over Wi-Fi meanwhile. Sets `phone.serial` and returns True when it is back."""
     end = time.monotonic() + limit
     model, last_ip = phone.model, getattr(phone, "last_ip", "")
+    hw = getattr(phone, "hw_serial", "")
     while not cancel.is_set() and time.monotonic() < end:
         try:
             ready = [d for d in list_devices() if d[2] == "device" and (not model or d[1] == model)]
@@ -265,11 +284,13 @@ def wait_for_phone(phone, cancel, limit=600.0, every=3.0):
             ready = []
         ready.sort(key=lambda d: is_wifi(d[0]))
         for serial, _model, _state in ready:
+            if hw and hardware_serial(serial) != hw:
+                continue                      # same model, but not the same phone
             if link_ok(serial):
                 phone.serial = serial
                 return True
         if not ready:
-            reconnect_wifi(last_ip)
+            reconnect_wifi(last_ip, hw)
         cancel.wait(every)
     return False
 
@@ -278,6 +299,62 @@ def wait_for_phone(phone, cancel, limit=600.0, every=3.0):
 
 def q(path):
     return shlex.quote(path)
+
+
+# Folders on the phone that are never deleted, renamed or replaced, whatever a listing or a file name says.
+PROTECTED_PHONE = {"/", "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0", "/storage/self",
+                   "/storage/self/primary", "/mnt", "/mnt/sdcard", "/data", "/system", "/vendor", "/product",
+                   "/apex", "/proc", "/sys", "/dev", "/odm", "/cache", "/sdcard/Android",
+                   "/storage/emulated/0/Android"}
+
+
+def phone_path_ok(path):
+    """True for an absolute, normal phone path that may be changed: not relative (the phone's shell would
+    resolve it from "/"), no "." or ".." parts, and not one of the phone's top folders or an SD card root."""
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path or "\n" in path:
+        return False
+    parts = [p for p in path.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return False
+    norm = "/" + "/".join(parts)
+    if norm in PROTECTED_PHONE or re.fullmatch(r"/storage/[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}(/Android)?", norm):
+        return False
+    return True
+
+
+def name_ok(name):
+    """True for a plain file name that stays inside its folder (no "/", not "." or "..", nothing empty)."""
+    return isinstance(name, str) and name not in ("", ".", "..") and "/" not in name and "\0" not in name
+
+
+def _require_phone_path(path, what):
+    if not phone_path_ok(path):
+        raise RuntimeError(f"{what} refused: “{path}” is not a safe place to change on the phone.")
+
+
+# File types that run code when opened. Copies from the phone are quarantined like downloads, and these are
+# shown in Finder instead of being opened straight from Phone Copy.
+RUNNABLE_EXTS = {".app", ".command", ".sh", ".bash", ".zsh", ".csh", ".tool", ".terminal", ".term", ".pkg",
+                 ".mpkg", ".dmg", ".scpt", ".scptd", ".applescript", ".workflow", ".action", ".jar", ".py",
+                 ".rb", ".pl", ".php", ".js", ".jxa", ".webloc", ".inetloc", ".fileloc", ".url", ".prefpane",
+                 ".kext", ".dylib", ".so", ".bundle", ".plugin", ".osax", ".shortcut", ".service", ".saver",
+                 ".qlgenerator", ".mdimporter", ".xpc", ".appex", ".mobileconfig", ".exe", ".bat", ".cmd",
+                 ".scr", ".vbs", ".ps1", ".desktop", ".configprofile", ".itermcolors", ".bom"}
+
+
+def is_runnable(name):
+    return os.path.splitext(name)[1].lower() in RUNNABLE_EXTS
+
+
+def quarantine(path):
+    """Mark a file (or a folder and everything in it) as coming from outside this Mac, like Safari and
+    AirDrop do, so Gatekeeper checks it before any app or script in it can run."""
+    value = f"0083;{int(time.time()):08x};Phone Copy;"
+    args = ["xattr", "-w"] + (["-r"] if os.path.isdir(path) and not os.path.islink(path) else [])
+    try:
+        run(args + ["com.apple.quarantine", value, path], timeout=60)
+    except OSError:
+        pass
 
 
 def fmt_size(n):
@@ -355,10 +432,20 @@ def load_json(path, default):
 
 
 def save_json(path, data):
+    """Write JSON so that only this user can read it, and atomically: a crash mid-write never leaves a
+    half-written (and then discarded) settings or history file behind."""
+    tmp = Path(str(path) + ".tmp")
     try:
-        path.write_text(json.dumps(data, indent=1))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(data, indent=1))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
     except OSError:
-        pass
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def is_hidden_rel(rel):
@@ -399,13 +486,47 @@ def make_thumbnail(local, outdir, size):
     return out if os.path.exists(out) else None
 
 
+# Formats that make ffmpeg open other files or network addresses named inside the media file (playlists,
+# manifests, streaming descriptions). A booby-trapped "video" could otherwise make ffmpeg read local files or
+# contact a server. Everything else ffmpeg can read stays allowed.
+UNSAFE_FORMATS = {"hls", "dash", "concat", "imf", "webm_dash_manifest", "sdp", "rtsp", "rtp", "sap", "tee"}
+_FORMATS = None
+
+
+def _safe_formats():
+    global _FORMATS
+    if _FORMATS is None:
+        names = []
+        if FFMPEG:
+            rc, out, _ = run([FFMPEG, "-hide_banner", "-demuxers"], timeout=15)
+            for line in out.splitlines():
+                m = re.match(r"^\s*D[.E ]*[d ]?\s+(\S+)\s", line)
+                if m and m.group(1) != "=":
+                    names += [n for n in m.group(1).split(",") if n not in UNSAFE_FORMATS]
+        _FORMATS = ",".join(sorted(set(names)))
+    return _FORMATS
+
+
+def ff_input(source):
+    """Options that go just before ffmpeg's / ffplay's / ffprobe's input: local files may only read local
+    files, a phone stream may only talk to Phone Copy's own local server, and playlist-like formats are off."""
+    remote = source.startswith("http://127.0.0.1:")
+    opts = ["-protocol_whitelist", "http,tcp" if remote else "file,pipe"]
+    formats = _safe_formats()
+    if formats:
+        opts += ["-format_whitelist", formats]
+    return opts
+
+
 def grid_thumbnail(source, kind, out, size, local=True):
     """Write a small PNG picture of an image or video (a local path or a web address) to `out`,
     at least `size` pixels on its short side. Returns `out`, or None when no picture could be made."""
     tmp = out + ".part.png"
     if FFMPEG:
         scale = f"scale={size}:{size}:force_original_aspect_ratio=increase"
-        tries = [["-ss", "1", "-i", source], ["-i", source]] if kind == "video" else [["-i", source]]
+        safe = ff_input(source)
+        tries = ([["-ss", "1", *safe, "-i", source], [*safe, "-i", source]] if kind == "video"
+                 else [[*safe, "-i", source]])
         for args in tries:
             rc, _, _ = run([FFMPEG, "-v", "error", "-y", *args, "-frames:v", "1", "-vf", scale, "-f", "image2",
                             "-c:v", "png", tmp], timeout=30)
@@ -440,8 +561,8 @@ AUDIO_LAG = 0.2
 
 def probe_video(path):
     """Return duration, frame rate and audio info for a video, or None if it can't be read."""
-    rc, out, _ = run([FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
-                     timeout=40)
+    rc, out, _ = run([FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+                      *ff_input(path), path], timeout=40)
     if rc != 0:
         return None
     try:
@@ -931,7 +1052,7 @@ class PhoneStream:
     def __init__(self):
         import http.server
         import socketserver
-        self.files = {}
+        self.files, self.tokens = {}, {}
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -941,6 +1062,14 @@ class PhoneStream:
                 pass
 
             def _entry(self):
+                # Only Phone Copy's own players may read: the Host must be this server (a web page that
+                # points its own domain at 127.0.0.1, "DNS rebinding", sends its domain here), and the
+                # address must carry the random secret given out by url().
+                host = (self.headers.get("Host") or "").strip().lower()
+                if host not in (f"127.0.0.1:{outer.port}", f"localhost:{outer.port}"):
+                    return None
+                if self.headers.get("Origin"):           # browsers send this; ffmpeg and ffplay don't
+                    return None
                 return outer.files.get(self.path.split("?", 1)[0].lstrip("/").split("/", 1)[0])
 
             def do_HEAD(self):
@@ -967,7 +1096,7 @@ class PhoneStream:
                         start = int(a or 0)
                         if b:
                             end = min(end, int(b))
-                if start >= size:
+                if start >= size or end < start:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{size}")
                     self.send_header("Content-Length", "0")
@@ -1014,8 +1143,11 @@ class PhoneStream:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def url(self, serial, path, size):
-        token = hashlib.sha1(f"{serial}|{path}|{size}".encode()).hexdigest()[:16]
-        self.files[token] = (serial, path, int(size))
+        key = (serial, path, int(size))
+        token = self.tokens.get(key)
+        if token is None:                       # unguessable, and different every time the app runs
+            token = self.tokens[key] = secrets.token_urlsafe(24)
+            self.files[token] = key
         return f"http://127.0.0.1:{self.port}/{token}/{urllib.parse.quote(posixpath.basename(path))}"
 
     def close(self):
@@ -1172,6 +1304,7 @@ class PhoneSide:
         self.serial = None
         self.model = ""
         self.last_ip = ""          # the phone's Wi-Fi address, used to find it again after the link drops
+        self.hw_serial = ""        # its serial number, to be sure a reconnected phone is the same one
 
     def ready(self):
         return bool(self.serial)
@@ -1240,7 +1373,13 @@ class PhoneSide:
                 continue
             ftype, size, mtime, full = parts
             full = full.replace("//", "/")
-            rel = full[len(base):] if full.startswith(base) else posixpath.basename(full)
+            # A file name with a line break in it could fake extra lines here. Real results always start
+            # with a file type, a size and a time, and lie inside the folder that was searched.
+            if ftype not in STAT_TYPES or not size.isdigit() or not mtime.isdigit() or not full.startswith(base):
+                continue
+            rel = full[len(base):]
+            if not rel or not phone_path_ok(full):
+                continue
             if not hidden and is_hidden_rel(rel):
                 continue
             is_dir = ftype == "directory"
@@ -1282,9 +1421,13 @@ class PhoneSide:
         return sum(sizes)
 
     def mkdir(self, path):
+        _require_phone_path(path, "New folder")
         self._check(self.shell("mkdir " + q(path)), "New folder")
 
     def rename(self, path, new_name):
+        if not name_ok(new_name):
+            raise RuntimeError("That name can't be used.")
+        _require_phone_path(path, "Rename")
         target = posixpath.join(posixpath.dirname(path), new_name)
         rc, out, _ = self.shell(f"[ -e {q(target)} ] && echo EXISTS")
         if "EXISTS" in out:
@@ -1294,6 +1437,9 @@ class PhoneSide:
     def delete(self, paths):
         errors = []
         for p in paths:
+            if not phone_path_ok(p):
+                errors.append(f"{p}: not deleted, it is a protected or unsafe place on the phone")
+                continue
             rc, out, err = self.shell("rm -rf " + q(p), timeout=600)
             if rc != 0 or err.strip():
                 errors.append(f"{posixpath.basename(p)}: {(err or out).strip()}")
@@ -1546,6 +1692,8 @@ def _swap_in(dst, temp, final):
             return False, str(exc)
         return True, ""
     old = final + ".phonecopy-old"
+    if not (phone_path_ok(final) and phone_path_ok(temp)):
+        return False, "Refused: not a safe place to replace on the phone."
     cmd = (f"mv {q(final)} {q(old)} && (mv {q(temp)} {q(final)} || (mv {q(old)} {q(final)}; exit 1)) "
            f"&& rm -rf {q(old)}")
     rc, out, err = dst.shell(cmd, timeout=300)
@@ -1555,7 +1703,8 @@ def _swap_in(dst, temp, final):
 def _clean_up(dst, path):
     try:
         if dst.key == "phone":
-            dst.shell("rm -rf " + q(path))
+            if phone_path_ok(path):
+                dst.shell("rm -rf " + q(path))
         elif os.path.isdir(path) and not os.path.islink(path):
             shutil.rmtree(path, ignore_errors=True)
         elif os.path.lexists(path):
@@ -1629,6 +1778,10 @@ def copy_items(src, dst, items, dest_dir, cancel, progress, job=None, resolver=N
         size = job.sizes[i - 1] if i - 1 < len(job.sizes) else None
         job.start_item(i, len(items), item["name"], size)
         progress(i, len(items), item["name"])
+        if not name_ok(item["name"]):
+            results.append({**base, "ok": False, "detail": "This name can't be copied safely."})
+            job.end_item(False)
+            continue
         if src.key == dst.key and (dest_dir + "/").startswith(item["path"].rstrip("/") + "/"):
             results.append({**base, "ok": False, "detail": "A folder can't be copied into itself."})
             job.end_item(False)
@@ -1684,6 +1837,8 @@ def copy_items(src, dst, items, dest_dir, cancel, progress, job=None, resolver=N
                 ok, detail = _swap_in(dst, target, dst.join(dest_dir, name))
             if not ok:
                 _clean_up(dst, target)                                         # the original stays untouched
+        if ok and src.key == "phone" and dst.key == "mac":
+            quarantine(dst.join(dest_dir, name))            # Gatekeeper checks it like a download
         job.end_item(ok, replaced=replacing)
         results.append({**base, "saved_as": name, "ok": ok, "detail": detail, "replaced": replacing and ok,
                         "bytes": size if size is not None else None})
@@ -1744,7 +1899,8 @@ def copy_one(src, dst, item, target, cancel, job=None):
             rc = 1
     if cancel.is_set():  # remove the half-copied item
         if dst.key == "phone":
-            dst.shell("rm -rf " + q(target))
+            if phone_path_ok(target):
+                dst.shell("rm -rf " + q(target))
         elif os.path.isdir(target):
             shutil.rmtree(target, ignore_errors=True)
         elif os.path.exists(target):

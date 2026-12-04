@@ -74,6 +74,10 @@ On the phone: enable USB debugging and tap **Allow** the first time.
 
 **View › Appearance** switches between Match System, Light and Dark (applies after a restart).
 
+## Security
+
+See [SECURITY.md](SECURITY.md) for the security audit, what was fixed, and how to report a problem.
+
 ## Files
 
 | File | What it holds |
@@ -84,7 +88,7 @@ On the phone: enable USB debugging and tap **Allow** the first time.
 | `core.py` | adb access, the Mac and Phone sides, copying, video probing (no UI code) |
 | `test_phone_copy.py` | Self-test: contrast, clipping, every feature on the Mac, and on the phone if connected |
 
-Run the checks with `python3 test_phone_copy.py` (or one group: `core`, `layout`, `mac`, `progress`, `dnd`, `conflicts`, `views`, `reconnect`, `loading`, `video`, `phone`).
+Run the checks with `python3 test_phone_copy.py` (or one group: `core`, `layout`, `mac`, `progress`, `dnd`, `conflicts`, `views`, `security`, `reconnect`, `loading`, `video`, `phone`).
 They use temporary settings and history and clean up after themselves.
 
 ## Making the Mac app
@@ -113,4 +117,3 @@ Drag the app to Applications to install it.
 - macOS asks permission the first time the app opens Desktop, Documents or Downloads, or moves a file to the
   Trash through Finder.
 
-`server.py` and `index.html` are the earlier browser-based version and can be deleted.
