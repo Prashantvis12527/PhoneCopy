@@ -1522,6 +1522,26 @@ def test_security(sample):
         finally:
             core.list_devices, core.hardware_serial, core.link_ok, core.reconnect_wifi = real
 
+        # --- Wi-Fi window: an old announcement of the phone must not hide the help
+        h = Harness("light", sample)
+        real_snap = core.BONJOUR.snapshot
+        try:
+            core.BONJOUR.snapshot = lambda: {"pairing": [], "connect": [("adb-OLD-x", "192.168.1.15:45227")]}
+            w = h.app.wifi
+            w.show()
+            h.pump(0.8)
+            w.mac_addr = "192.168.1.3"
+            for mode in ("code", "qr"):
+                w.set_mode(mode)
+                w.elapsed = 20
+                h.pump(1.6)
+                text = w.status.cget("text")
+                check(f"Wi-Fi help shows despite a stale announcement ({mode})", "Can’t see the phone" in text and "192.168.1.3" in text, text)
+            w.hide()
+        finally:
+            core.BONJOUR.snapshot = real_snap
+            h.close()
+
         # --- saved files
         target = work / "settings.json"
         target.write_text("{}")

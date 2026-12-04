@@ -2415,6 +2415,7 @@ class WifiSheet(tk.Frame):
         self.visible, self.busy = True, False
         self.gen += 1
         self.elapsed, self.found_before = 0.0, False
+        self.mac_addr = getattr(self, "mac_addr", "")
         self.stage = "pair"
         self.code.set_text("", notify=False)
         self.port.set_text("", notify=False)
@@ -2438,6 +2439,7 @@ class WifiSheet(tk.Frame):
             if not self.visible or not result:
                 return
             tips, mac = result
+            self.mac_addr = mac or ""
             self.tip_list = tips
             if not self.ip.text:
                 if tips:
@@ -2554,9 +2556,8 @@ class WifiSheet(tk.Frame):
                 hit = next((addr for name, addr in pairing if name == self.qr_name), None)
                 if hit:
                     self._pair(hit, self.qr_pw, True)
-                elif self.elapsed > 14 and not pairing and not snap["connect"]:
-                    self._say("Your Mac can’t see the phone yet. Check that both are on the same Wi-Fi, that "
-                              "“Wireless debugging” is on, and that this Mac isn’t using a VPN.", "warning")
+                elif self.elapsed > 14 and not pairing:
+                    self._say(self._not_found_text(qr=True), "warning")
                 else:
                     self._say("Waiting for your phone to scan the code…")
             else:
@@ -2575,10 +2576,23 @@ class WifiSheet(tk.Frame):
                     self.found_before = False
                     self._addr_note(False)
                     self._say("The pairing screen closed. Tap “Pair device with pairing code” again.", "warning")
-                elif self.elapsed > 14 and not snap["connect"] and not self.ip.text.strip().endswith("."):
-                    self._say("Your Mac can’t see the phone yet. You can still type the address from the phone, "
-                              "or check that both are on the same Wi-Fi with “Wireless debugging” on.", "warning")
+                elif self.elapsed > 14:
+                    # (an old announcement of the phone can linger on the network after it left, so only a
+                    # live pairing screen counts as "seen")
+                    self._say(self._not_found_text(qr=False), "warning")
         self.tick_job = self.app.root.after(700, self._tick)
+
+    def _not_found_text(self, qr):
+        """What to check when no pairing screen shows up on the network, with this Mac's own address."""
+        screen = "Pair device with QR code" if qr else "Pair device with pairing code"
+        net = ""
+        if self.mac_addr:
+            prefix = self.mac_addr.rsplit(".", 1)[0] + "."
+            net = (f" This Mac is {self.mac_addr}, so the phone’s IP under Wireless debugging should also start "
+                   f"with {prefix[:-1]}.")
+        tail = "" if qr else " Or type the IP address and port shown on the phone into Phone address."
+        return (f"Can’t see the phone yet. Keep “{screen}” open on the phone, and check it is on the same Wi-Fi "
+                f"(not mobile data, a guest network or a VPN).{net}{tail}")
 
     # ----- pairing and connecting -----
 
