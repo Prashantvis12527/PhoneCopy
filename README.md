@@ -2,6 +2,27 @@
 
 Browse, preview and copy files between your Mac and an Android phone, by USB cable or over Wi-Fi (wireless debugging).
 
+## Install
+
+1. Download **Phone-Copy.dmg** from the [latest release](https://github.com/Prashantvis12527/PhoneCopy/releases/latest).
+   It runs on Macs with Apple Silicon (M1 or newer) and macOS 11 or later.
+2. Open the DMG and drag **Phone Copy** into **Applications**.
+3. Install the two free tools it uses (once), in Terminal:
+
+   ```bash
+   brew install android-platform-tools ffmpeg
+   ```
+
+   (No Homebrew? Get it from [brew.sh](https://brew.sh).)
+4. Open Phone Copy. The app isn't signed with an Apple Developer ID yet, so the first time macOS says it
+   can't check it. Click **Done**, then open **System Settings › Privacy & Security**, scroll down and click
+   **Open Anyway** next to "Phone Copy" (on older macOS: right-click the app and choose **Open**). After that
+   it opens normally.
+5. On the phone: turn on **Developer options › USB debugging**, plug in the cable and tap **Allow**. For Wi-Fi,
+   click **Wi-Fi** in the app and follow the steps.
+
+## Run from source
+
 ```bash
 python3 phone_copy.py
 ```
