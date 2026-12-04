@@ -127,7 +127,9 @@ def setup_ttk(root):
     style.configure("Treeview.Heading", background=C["surface2"], foreground=C["muted"], font=F["caption_b"],
                     relief="flat", borderwidth=0, padding=(12, 9))
     style.map("Treeview.Heading", background=[("active", C["hover"])], foreground=[("active", C["text"])])
-    style.configure("Hist.Treeview", rowheight=30)
+    style.configure("Hist.Treeview", rowheight=40)
+    style.configure("Hist.Treeview.Heading", background=C["surface2"], foreground=C["muted"], font=F["caption_b"],
+                    relief="flat", borderwidth=0, padding=(12, 8))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -268,6 +270,15 @@ def _g_sun(g):
 def _g_moon(g): g.arc(4, 4, 20, 20, 60, 250); g.arc(9, 3, 23, 17, 70, 215)
 def _g_more(g): g.dot(5, 12, 1.4); g.dot(12, 12, 1.4); g.dot(19, 12, 1.4)
 def _g_external(g): g.line((14, 4), (20, 4), (20, 10)); g.line((20, 4), (11, 13)); g.line((18, 14), (18, 19.5), (4.5, 19.5), (4.5, 6), (10, 6))
+
+def _g_list(g):
+    for y in (6, 12, 18):
+        g.dot(5, y, 1.3); g.line((9, y), (20, y))
+def _g_grid(g): g.rrect(4, 4, 11, 11, 1.6); g.rrect(13, 4, 20, 11, 1.6); g.rrect(4, 13, 11, 20, 1.6); g.rrect(13, 13, 20, 20, 1.6)
+def _g_sliders(g):
+    g.line((4, 7), (20, 7)); g.line((4, 17), (20, 17))
+    g.oval(13, 4.5, 18, 9.5, fill=True); g.oval(6, 14.5, 11, 19.5, fill=True)
+def _g_export(g): g.line((12, 15), (12, 4)); g.line((8, 8), (12, 4), (16, 8)); g.line((5, 13), (5, 20), (19, 20), (19, 13))
 
 
 GLYPHS = {n[3:]: f for n, f in list(globals().items()) if n.startswith("_g_") and callable(f)}
@@ -574,6 +585,83 @@ class Btn(tk.Canvas):
             else:
                 self.create_text(x, h / 2, text=self._text, anchor="w", font=self._font, fill=fg)
             x += width + 8
+
+
+class IconSwitch(tk.Canvas):
+    """A compact switch of icon-only choices (for example List / Grid). options: [(key, glyph, tip)]."""
+
+    def __init__(self, parent, options, command, value=None, bg=None):
+        self.options, self.command = options, command
+        self.value = value or options[0][0]
+        self._hover = None
+        self._cw, self._h = 36, 32
+        super().__init__(parent, width=self._cw * len(options) + 8, height=self._h, bg=bg or _bg(parent), bd=0,
+                         highlightthickness=0, cursor="pointinghand")
+        self.bind("<Button-1>", self._click)
+        self.bind("<Motion>", lambda e: self._hover_to(self._index(e.x)))
+        self.bind("<Leave>", lambda _e: self._hover_to(None))
+        self.tips = [Tooltip(self, "")]
+        self._draw()
+
+    def _index(self, x):
+        i = int((x - 4) // self._cw)
+        return i if 0 <= i < len(self.options) else None
+
+    def _hover_to(self, i):
+        if i != self._hover:
+            self._hover = i
+            self.tips[0].text = self.options[i][2] if i is not None else ""
+            self._draw()
+
+    def _click(self, e):
+        i = self._index(e.x)
+        if i is not None and self.options[i][0] != self.value:
+            self.set(self.options[i][0])
+            self.command(self.value)
+
+    def set(self, value):
+        self.value = value
+        self._draw()
+
+    def get(self):
+        return self.value
+
+    def _draw(self):
+        self.delete("all")
+        bordered_rect(self, 1, 1, self._cw * len(self.options) + 6, self._h - 1, 9, C["hover"], C["border"])
+        for i, (key, glyph, _tip) in enumerate(self.options):
+            x = 4 + i * self._cw
+            on = key == self.value
+            if on:
+                bordered_rect(self, x, 4, x + self._cw - 1, self._h - 4, 6, C["surface"], C["border2"])
+            colour = C["text"] if on or self._hover == i else C["muted"]
+            draw_glyph(self, glyph, x + self._cw / 2, self._h / 2, 16, colour)
+
+
+class StatTile(tk.Frame):
+    """A number with a caption, for summary rows (for example "1.2 GB  ·  Data copied")."""
+
+    def __init__(self, parent, caption, glyph=None, tint="accent", bg=None):
+        super().__init__(parent, bg=C["surface"], highlightthickness=1, highlightbackground=C["border"],
+                         highlightcolor=C["border"])
+        inner = tk.Frame(self, bg=C["surface"])
+        inner.pack(fill="both", expand=True, padx=16, pady=12)
+        if glyph:
+            disc = tk.Canvas(inner, width=36, height=36, bg=C["surface"], bd=0, highlightthickness=0)
+            round_rect(disc, 0, 0, 36, 36, 10, fill=C[tint + "_soft"] if tint + "_soft" in C else C["hover"], outline="")
+            draw_glyph(disc, glyph, 18, 18, 18, C[tint] if tint in C else C["text"])
+            disc.pack(side="left", padx=(0, 12))
+        text = tk.Frame(inner, bg=C["surface"])
+        text.pack(side="left", fill="x")
+        self.value = tk.Label(text, text="—", font=F["h3"], fg=C["text"], bg=C["surface"], anchor="w")
+        self.value.pack(anchor="w")
+        self.caption = tk.Label(text, text=caption, font=F["caption"], fg=C["muted"], bg=C["surface"], anchor="w")
+        self.caption.pack(anchor="w")
+
+    def set(self, value, caption=None, colour=None):
+        self.value.configure(text=value, fg=colour or C["text"])
+        if caption is not None:
+            self.caption.configure(text=caption)
 
 
 class Segmented(tk.Canvas):

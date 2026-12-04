@@ -47,6 +47,16 @@ PIXEL_BUDGET = 360_000 if HAVE_PIL else 230_000
 FULL_RATE_PIXELS = 250_000   # frames up to this size play at 30 fps, bigger ones at 20 fps
 
 
+SHOW_KINDS = {                      # "Show" filter: label and the file kinds it keeps (folders always stay)
+    "all": ("All items", None),
+    "image": ("Photos", {"image"}),
+    "video": ("Videos", {"video"}),
+    "audio": ("Music and audio", {"audio"}),
+    "doc": ("Documents", {"doc", "sheet", "slides"}),
+    "archive": ("Archives and apps", {"archive", "app"}),
+}
+
+
 def file_kind(name, is_dir):
     """Key into the file-icon palette: folder, image, video, audio, doc, sheet, slides, archive, app, file."""
     if is_dir:
@@ -119,14 +129,25 @@ class Browser:
                       for k in ("mac", "phone")}
         self.entries, self.rows = [], {}
         self.mode = "folder"          # "folder" or "search"
-        self.sort_key, self.sort_rev = "name", False
         self.token = 0
         self.place_items = []
         self._hover_row = None
         self._loading = False
         self._load_job = None
         self.hidden = tk.BooleanVar(value=False)
+        # view options: only the main browser remembers them (the destination picker is always a list)
+        self.remember = not folders_only and not prefix
+        st = app.settings if self.remember else {}
+        self.view = tk.StringVar(value=st.get("view", "list") if not folders_only else "list")
+        self.tile = tk.StringVar(value=st.get("tile", "m"))
+        self.show_kind = tk.StringVar(value=st.get("show_kind", "all"))
+        self.folders_first = tk.BooleanVar(value=st.get("folders_first", True))
+        self.sort_var = tk.StringVar(value=st.get("sort", "name"))
+        self.sort_key = self.sort_var.get() if self.sort_var.get() in ("name", "size", "modified", "kind") else "name"
+        self.sort_rev = bool(st.get("sort_rev", False))
+        self.desc = tk.BooleanVar(value=self.sort_rev)
         app.browsers.append(self)
+        self.grid = None
         self._build(parent)
 
     # ----- convenience -----
@@ -180,6 +201,15 @@ class Browser:
             kit.Btn(bar, text="Search subfolders", kind="ghost", size="sm", command=self.deep_search,
                     bg=C["surface"]).pack(side="left", padx=(8, 4))
             kit.Switch(bar, "Hidden files", self.hidden, command=self.refresh, bg=C["surface"]).pack(side="left")
+            if not self.folders_only:
+                tk.Frame(bar, bg=C["border2"], width=1, height=22).pack(side="left", padx=(14, 10))
+                self.view_switch = kit.IconSwitch(bar, [("list", "list", "View as list  ⌃⌘1"),
+                                                        ("grid", "grid", "View as grid  ⌃⌘2")],
+                                                  self.set_view, value=self.view.get(), bg=C["surface"])
+                self.view_switch.pack(side="left")
+                self.btn_view = kit.Btn(bar, glyph="sliders", kind="ghost", command=self.view_menu,
+                                        tip="View options: sort, show, icon size", bg=C["surface"])
+                self.btn_view.pack(side="left", padx=(6, 0))
         else:
             self.search = None
             frame(cardf).pack(pady=3)
@@ -212,6 +242,9 @@ class Browser:
         self.tree.configure(yscrollcommand=self.scroll.set)
         self.scroll.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="both", expand=True)
+        if not self.folders_only:
+            self.grid = GridView(self, lst)
+            self.grid.size = self.tile.get() if self.tile.get() in GridView.TILE else "m"
         # Widgets that are mapped for the first time flash black for a moment on macOS, so the empty-folder
         # message lives in a holder that stays in place under the list and is only raised when needed.
         self.empty_holder = tk.Frame(lst, bg=C["surface"])
@@ -306,10 +339,7 @@ class Browser:
                               command=lambda k=key: self.sort_by(k))
 
     def sort_by(self, key):
-        self.sort_rev = not self.sort_rev if self.sort_key == key else key != "name"
-        self.sort_key = key
-        self._headings()
-        self.render(keep_selection=True)
+        self.set_sort(key, not self.sort_rev if self.sort_key == key else key not in ("name", "kind"))
 
     # ----- hover highlight -----
 
@@ -570,13 +600,18 @@ class Browser:
         term = self.term().lower()
         pool = [e for e in self.entries if e["is_dir"]] if self.folders_only else self.entries
         shown = [e for e in pool if not term or term in (e["rel"] or e["name"]).lower()]
+        wanted_kinds = SHOW_KINDS.get(self.show_kind.get(), (None, None))[1]
+        if wanted_kinds and not self.folders_only:
+            shown = [e for e in shown if e["is_dir"] or file_kind(e["name"], False) in wanted_kinds]
         keys = {
             "name": lambda e: (e["rel"] or e["name"]).lower(),
             "size": lambda e: e["size"] if e["size"] is not None else -1,
             "modified": lambda e: e["mtime"],
+            "kind": lambda e: (kind_of(e["name"], e["is_dir"]).lower(), (e["rel"] or e["name"]).lower()),
         }
         shown.sort(key=keys[self.sort_key], reverse=self.sort_rev)
-        shown.sort(key=lambda e: not e["is_dir"])
+        if self.folders_first.get() or self.folders_only:
+            shown.sort(key=lambda e: not e["is_dir"])
 
         self._hover_row = None
         self.tree.delete(*self.tree.get_children())
@@ -596,10 +631,15 @@ class Browser:
             self.rows[iid] = e
             if e[by] in wanted:
                 picked.append(iid)
+        if self.grid is not None and self.view_is_grid():
+            self.grid.render()
+        self._stack()
         if picked:
             self.tree.selection_set(picked)
             self.tree.see(picked[0])
             self.tree.focus(picked[0])
+            if self.grid is not None and self.view_is_grid():
+                self.grid.see(picked[0])
 
         if shown:
             self._hide_empty()
@@ -638,6 +678,8 @@ class Browser:
         for r in self.tree.selection():   # a selected row never keeps the hover tint
             tags = [t for t in self.tree.item(r, "tags") if t != "hover"]
             self.tree.item(r, tags=tags)
+        if self.grid is not None and self.view_is_grid():
+            self.grid.sync_selection()
         self._update_info()
         if self.on_select:
             self.on_select(self)
@@ -645,6 +687,89 @@ class Browser:
     def _changed(self):
         if self.on_change:
             self.on_change(self)
+
+    # ----- view options -----
+
+    def view_is_grid(self):
+        return self.grid is not None and self.view.get() == "grid"
+
+    def _stack(self):
+        """Put the list or the grid in front; the empty message and the spinner stay above both."""
+        if self.grid is None:
+            return
+        if self.view_is_grid():
+            self.grid.frame.lift()
+        else:
+            self.grid.frame.lower()
+        if self.empty_visible:
+            self.empty_holder.lift()
+        if self.loading.winfo_ismapped() and self._loading:
+            self.loading.lift()
+
+    def _save_view(self):
+        if self.remember:
+            self.app.settings.update(view=self.view.get(), tile=self.tile.get(), show_kind=self.show_kind.get(),
+                                     folders_first=self.folders_first.get(), sort=self.sort_key,
+                                     sort_rev=self.sort_rev)
+            save_json(core.SETTINGS_FILE, self.app.settings)
+
+    def set_view(self, view):
+        if self.grid is None or view not in ("list", "grid"):
+            return
+        self.view.set(view)
+        self.view_switch.set(view)
+        self._save_view()
+        if view == "grid":
+            self.grid.render()
+            sel = self.tree.selection()
+            if sel:
+                self.grid.see(sel[0])
+            self.grid.canvas.focus_set()
+        else:
+            self.tree.focus_set()
+            sel = self.tree.selection()
+            if sel:
+                self.tree.see(sel[0])
+        self._stack()
+
+    def set_tile(self, size):
+        if self.grid is None:
+            return
+        order = list(GridView.TILE)
+        if size in ("+", "-"):
+            i = order.index(self.tile.get()) + (1 if size == "+" else -1)
+            size = order[min(max(i, 0), len(order) - 1)]
+        self.tile.set(size)
+        self.grid.size = size
+        self._save_view()
+        if self.view.get() != "grid":
+            self.set_view("grid")
+        else:
+            self.grid.layout()
+
+    def set_sort(self, key=None, descending=None):
+        if key is not None:
+            self.sort_key = key
+            self.sort_var.set(key)
+        if descending is not None:
+            self.sort_rev = descending
+            self.desc.set(descending)
+        self._headings()
+        self._save_view()
+        self.render(keep_selection=True)
+
+    def set_show(self, kind):
+        self.show_kind.set(kind)
+        self._save_view()
+        self.render(keep_selection=True)
+
+    def view_menu(self):
+        m = self.app.build_view_menu(tk.Menu(self.app.root, tearoff=0), self)
+        b = self.btn_view
+        try:
+            m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height() + 4)
+        finally:
+            m.grab_release()
 
     # ----- actions -----
 
@@ -668,6 +793,481 @@ class Browser:
         if row and row not in self.tree.selection():
             self.tree.selection_set(row)
         self.app.context_menu(self, e.x_root, e.y_root)
+        return "break"
+
+
+# ---------------------------------------------------------------------------------------------
+# Thumbnails and the grid view
+# ---------------------------------------------------------------------------------------------
+
+THUMB_KINDS = {"image", "video"}
+MAC_THUMB_KINDS = THUMB_KINDS | {"doc", "sheet", "slides"}
+PAGE_EXTS = {".pdf", ".doc", ".docx", ".pages", ".rtf", ".xls", ".xlsx", ".numbers", ".ppt", ".pptx", ".key"}
+
+
+class Thumbs:
+    """Small pictures of photos and videos for the grid, made in the background two at a time.
+
+    The newest request is served first, so the tiles on screen fill in before the ones scrolled
+    past. Pictures are kept on disk (in the user's Caches folder) so a folder opens instantly the
+    next time, and the last few hundred are also kept in memory."""
+
+    MEMORY = 600
+
+    def __init__(self, app):
+        self.app = app
+        self.dir = Path.home() / "Library" / "Caches" / "com.phonecopy.app" / "thumbs"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.mem = {}                       # key -> PhotoImage
+        self.failed = set()
+        self.waiting = []                   # newest last
+        self.queued = {}                    # key -> list of callbacks
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.workers = 0
+        threading.Thread(target=self._prune, daemon=True).start()
+
+    def _prune(self, days=30):
+        cutoff = time.time() - days * 86400
+        for f in self.dir.glob("*.png"):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink()
+            except OSError:
+                pass
+
+    @staticmethod
+    def can(side_key, entry):
+        kind = file_kind(entry["name"], entry["is_dir"])
+        if kind not in (MAC_THUMB_KINDS if side_key == "mac" else THUMB_KINDS):
+            return False
+        if kind not in THUMB_KINDS and os.path.splitext(entry["name"])[1].lower() not in PAGE_EXTS:
+            return False                    # plain text and code look better as their icon
+        return bool(core.FFMPEG) or side_key == "mac"
+
+    def key(self, side_key, entry, size):
+        raw = f"{side_key}|{entry['path']}|{entry.get('size')}|{entry.get('mtime')}|{size}"
+        return hashlib.sha1(raw.encode()).hexdigest()
+
+    def get(self, side_key, entry, size, on_ready):
+        """The picture if it is ready; otherwise None, and `on_ready(key)` is called once it is."""
+        key = self.key(side_key, entry, size)
+        if key in self.mem:
+            return self.mem[key]
+        if key in self.failed:
+            return None
+        png = self.dir / f"{key}.png"
+        if png.exists():
+            photo = self._load(key, png, size)
+            if photo is not None:
+                return photo
+        with self.lock:
+            if key in self.queued:
+                self.queued[key].append(on_ready)
+                self.waiting = [w for w in self.waiting if w[0] != key] + [w for w in self.waiting if w[0] == key]
+                return None
+            if side_key == "phone":
+                if not self.app.sides["phone"].ready():
+                    return None
+                source, local = self.app.stream_url(entry), False
+            else:
+                source, local = entry["path"], True
+            self.queued[key] = [on_ready]
+            self.waiting.append((key, source, file_kind(entry["name"], False), str(png), size, local))
+            if self.workers < 2:
+                self.workers += 1
+                threading.Thread(target=self._work, daemon=True).start()
+        return None
+
+    def forget_waiting(self):
+        """Drop requests that have not started (for example after leaving the folder)."""
+        with self.lock:
+            for key, *_rest in self.waiting:
+                self.queued.pop(key, None)
+            self.waiting = []
+
+    def _work(self):
+        while True:
+            with self.lock:
+                if not self.waiting:
+                    self.workers -= 1
+                    return
+                key, source, kind, out, size, local = self.waiting.pop()
+            try:
+                made = core.grid_thumbnail(source, kind, out, size * 2, local=local)
+            except Exception:
+                made = None
+            self.app.call_soon(lambda k=key, m=made, s=size: self._done(k, m, s))
+
+    def _done(self, key, made, size):
+        with self.lock:
+            callbacks = self.queued.pop(key, [])
+        if not made or self._load(key, Path(made), size) is None:
+            self.failed.add(key)
+            return
+        for cb in callbacks:
+            try:
+                cb(key)
+            except tk.TclError:
+                pass
+
+    def _load(self, key, png, size):
+        if not kit.HAVE_PIL:
+            return None
+        try:
+            from PIL import Image, ImageDraw, ImageOps, ImageTk
+            img = Image.open(png)
+            if img.mode in ("RGBA", "LA", "P"):        # pages with transparency go on white, not black
+                img = img.convert("RGBA")
+                white = Image.new("RGBA", img.size, (255, 255, 255, 255))
+                img = Image.alpha_composite(white, img)
+            img = img.convert("RGB")
+            img = ImageOps.fit(img, (size, size), Image.LANCZOS)
+            mask = Image.new("L", (size * 4, size * 4), 0)
+            ImageDraw.Draw(mask).rounded_rectangle([0, 0, size * 4 - 1, size * 4 - 1], radius=size * 4 // 12, fill=255)
+            img.putalpha(mask.resize((size, size), Image.LANCZOS))
+            photo = ImageTk.PhotoImage(img)
+        except Exception:
+            self.failed.add(key)
+            return None
+        if len(self.mem) >= self.MEMORY:
+            for old in list(self.mem)[: self.MEMORY // 4]:
+                self.mem.pop(old, None)
+        self.mem[key] = photo
+        return photo
+
+
+class GridView:
+    """The folder as a grid of tiles with thumbnails.
+
+    The (hidden) Treeview stays the one place that holds the rows and the selection, so copy, paste,
+    rename, delete, the context menu and drag and drop work the same in both views. This class only
+    draws the rows as tiles and turns clicks and keys into Treeview selections."""
+
+    TILE = {"s": 72, "m": 112, "l": 168}
+    GAP, PAD = 8, 18
+
+    def __init__(self, browser, parent):
+        self.b, self.app = browser, browser.app
+        S = C["surface"]
+        self.frame = tk.Frame(parent, bg=S)
+        self.canvas = tk.Canvas(self.frame, bg=S, bd=0, highlightthickness=0, takefocus=1, yscrollincrement=6)
+        self.scroll = kit.Scrollbar(self.frame, command=self.canvas.yview, bg=S)
+        self.canvas.configure(yscrollcommand=self._scrolled)
+        self.scroll.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.frame.place(x=0, y=0, relwidth=1, relheight=1)
+        self.frame.lower()
+        self.size = "m"
+        self.order, self.tiles, self.keys = [], {}, {}
+        self.cols, self.height = 1, 0
+        self.hover = self.drop = self.anchor = None
+        self._press = None
+        self._layout_job = self._fetch_job = None
+        self._width = 0
+        self._selected = set()
+        c = self.canvas
+        c.bind("<Configure>", self._configured)
+        c.bind("<Button-1>", self._click)
+        c.bind("<Double-1>", self._double)
+        c.bind("<B1-Motion>", self._drag)
+        c.bind("<ButtonRelease-1>", self._release)
+        c.bind("<Motion>", self._motion)
+        c.bind("<Leave>", lambda _e: self._set_hover(None))
+        c.bind("<MouseWheel>", self._wheel)
+        for seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
+            c.bind(seq, self._context)
+        for key, step in (("Left", (0, -1)), ("Right", (0, 1)), ("Up", (-1, 0)), ("Down", (1, 0))):
+            c.bind(f"<{key}>", lambda e, s=step: self._arrow(s, e))
+        c.bind("<Return>", lambda _e: self.b.open_selected())
+
+    # ----- geometry -----
+
+    def metrics(self):
+        t = self.TILE[self.size]
+        return t, t + 22, t + 84          # thumbnail, tile width, tile height
+
+    def _configured(self, e):
+        if e.width != self._width:
+            self._width = e.width
+            if self._layout_job:
+                self.canvas.after_cancel(self._layout_job)
+            self._layout_job = self.canvas.after(60, self.layout)
+
+    def _wheel(self, e):
+        if self.height > self.canvas.winfo_height():
+            self.canvas.yview_scroll(-int(e.delta), "units")
+            self._schedule_fetch()
+        return "break"
+
+    def _scrolled(self, first, last):
+        self.scroll.set(first, last)
+        self._schedule_fetch()
+
+    def at(self, x, y):
+        """The row id of the tile at canvas-widget point (x, y), or None."""
+        cx, cy = self.canvas.canvasx(x), self.canvas.canvasy(y)
+        _t, tw, th = self.metrics()
+        for iid, tile in self.tiles.items():
+            if tile["x"] <= cx <= tile["x"] + tw and tile["y"] <= cy <= tile["y"] + th:
+                return iid
+        return None
+
+    # ----- drawing -----
+
+    def render(self):
+        self.order = list(self.b.tree.get_children())
+        self.app.thumbs.forget_waiting()
+        self.canvas.yview_moveto(0)
+        self.layout()
+
+    def layout(self):
+        self._layout_job = None
+        c = self.canvas
+        c.delete("all")
+        self.tiles, self.keys = {}, {}
+        width = max(c.winfo_width(), 200)
+        t, tw, th = self.metrics()
+        self.cols = cols = max(1, (width - 2 * self.PAD + self.GAP) // (tw + self.GAP))
+        used = cols * tw + (cols - 1) * self.GAP
+        x0 = max(self.PAD, (width - used) // 2)
+        name_font, cap_font = F["small"], F["caption"]
+        for i, iid in enumerate(self.order):
+            e = self.b.rows.get(iid)
+            if e is None:
+                continue
+            row, col = divmod(i, cols)
+            x, y = x0 + col * (tw + self.GAP), self.PAD + row * (th + self.GAP)
+            bg = kit.round_rect(c, x, y, x + tw, y + th, 12, fill=C["surface"], outline="")
+            kind = file_kind(e["name"], e["is_dir"])
+            cx, cy = x + tw / 2, y + 11 + t / 2
+            img = c.create_image(cx, cy)
+            name = e["rel"] if self.b.mode == "search" and e["rel"] else e["name"]
+            c.create_text(cx, y + t + 20, text=self._fit(name, tw - 14, name_font), font=name_font,
+                          fill=C["text"], width=tw - 14, justify="center", anchor="n")
+            caption = "Folder" if e["is_dir"] else fmt_size(e["size"])
+            c.create_text(cx, y + th - 9, text=caption, font=cap_font, fill=C["muted"], anchor="s")
+            self.tiles[iid] = {"x": x, "y": y, "bg": bg, "img": img, "kind": kind, "badge": False}
+            self._set_icon(iid)
+        rows = (len(self.order) + cols - 1) // cols
+        self.height = 2 * self.PAD + rows * (th + self.GAP)
+        c.configure(scrollregion=(0, 0, width, self.height))
+        self.sync_selection()
+        self._schedule_fetch()
+
+    @staticmethod
+    def _fit(name, width, font):
+        """Shorten a long name in the middle so it fits on two lines: "VID_20260617…4530.mp4"."""
+        room = width * 1.85
+        if font.measure(name) <= room:
+            return name
+        tail = name[-8:]
+        lo, hi = 1, len(name) - 8
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.measure(name[:mid] + "…" + tail) <= room:
+                lo = mid
+            else:
+                hi = mid - 1
+        return name[:lo] + "…" + tail
+
+    def _set_icon(self, iid, photo=None):
+        tile = self.tiles.get(iid)
+        if tile is None:
+            return
+        t = self.metrics()[0]
+        c = self.canvas
+        if photo is None:
+            photo = kit.file_icon(tile["kind"], int(t * 0.66))
+        if photo is not None:
+            c.itemconfigure(tile["img"], image=photo)
+        else:                                   # no Pillow: a plain text symbol instead of the icon
+            c.delete(tile["img"])
+            t, tw, _th = self.metrics()
+            tile["img"] = c.create_text(tile["x"] + tw / 2, tile["y"] + 11 + t / 2, font=("Apple Color Emoji", t // 3),
+                                        text=icon_for(self.b.rows[iid]["name"], tile["kind"] == "folder"))
+        return photo
+
+    def _thumb_ready(self, key):
+        iid = next((i for i, k in self.keys.items() if k == key), None)
+        if iid is None or iid not in self.tiles:
+            return
+        e = self.b.rows.get(iid)
+        if e is None:
+            return
+        t = self.metrics()[0]
+        photo = self.app.thumbs.get(self.b.key, e, t, self._thumb_ready)
+        if photo is not None:
+            self._show_thumb(iid, photo)
+
+    def _show_thumb(self, iid, photo):
+        tile = self.tiles[iid]
+        c = self.canvas
+        c.itemconfigure(tile["img"], image=photo)
+        if tile["kind"] == "video" and not tile["badge"]:
+            t, tw, _th = self.metrics()
+            bx, by = tile["x"] + tw / 2, tile["y"] + 11 + t / 2
+            r = max(11, t // 7)
+            c.create_oval(bx - r, by - r, bx + r, by + r, fill="#000000", outline="", stipple="gray50")
+            kit.draw_glyph(c, "play", bx + 1, by, r * 1.3, "#FFFFFF")
+            tile["badge"] = True
+
+    def _schedule_fetch(self):
+        if self._fetch_job is None:
+            self._fetch_job = self.canvas.after(90, self._fetch_visible)
+
+    def _fetch_visible(self):
+        """Ask for thumbnails of the tiles on screen (and one screen below)."""
+        self._fetch_job = None
+        if not self.b.view_is_grid() or not self.tiles:
+            return
+        c = self.canvas
+        top = c.canvasy(0)
+        bottom = top + c.winfo_height() * 2
+        t = self.metrics()[0]
+        side = self.b.key
+        for iid in self.order:
+            tile = self.tiles.get(iid)
+            if tile is None or tile["y"] > bottom:
+                if tile is not None and tile["y"] > bottom:
+                    break
+                continue
+            if tile["y"] + 300 < top or iid in self.keys:
+                continue
+            e = self.b.rows.get(iid)
+            if e is None or not Thumbs.can(side, e):
+                continue
+            self.keys[iid] = self.app.thumbs.key(side, e, t)
+            photo = self.app.thumbs.get(side, e, t, self._thumb_ready)
+            if photo is not None:
+                self._show_thumb(iid, photo)
+
+    # ----- selection look -----
+
+    def _fill(self, iid):
+        if iid == self.drop:
+            return C["accent_soft"]
+        if iid in self._selected:
+            return C["select"]
+        if iid == self.hover:
+            return C["hover"]
+        return C["surface"]
+
+    def sync_selection(self):
+        self._selected = set(self.b.tree.selection())
+        for iid, tile in self.tiles.items():
+            self.canvas.itemconfigure(tile["bg"], fill=self._fill(iid))
+
+    def _repaint(self, *iids):
+        for iid in iids:
+            tile = self.tiles.get(iid)
+            if tile:
+                self.canvas.itemconfigure(tile["bg"], fill=self._fill(iid))
+
+    def _set_hover(self, iid):
+        if iid != self.hover:
+            old, self.hover = self.hover, iid
+            self._repaint(old, iid)
+
+    def mark_drop(self, iid):
+        if iid != self.drop:
+            old, self.drop = self.drop, iid
+            self._repaint(old, iid)
+
+    def see(self, iid):
+        tile = self.tiles.get(iid)
+        if tile is None or not self.height:
+            return
+        c = self.canvas
+        top, h = c.canvasy(0), c.winfo_height()
+        th = self.metrics()[2]
+        if tile["y"] < top:
+            c.yview_moveto(max(0, tile["y"] - self.PAD) / self.height)
+        elif tile["y"] + th > top + h:
+            c.yview_moveto(max(0, tile["y"] + th + self.PAD - h) / self.height)
+
+    # ----- mouse and keys -----
+
+    def _motion(self, e):
+        self._set_hover(self.at(e.x, e.y))
+
+    def _click(self, e):
+        self.canvas.focus_set()
+        tree = self.b.tree
+        iid = self.at(e.x, e.y)
+        shift = bool(e.state & 0x0001)
+        cmd = bool(e.state & 0x0008 or e.state & 0x0010)
+        self._press = {"x": e.x, "y": e.y, "iid": iid, "keep": False, "dragged": False}
+        if iid is None:
+            if not (shift or cmd):
+                tree.selection_set(())
+            return
+        if shift and self.anchor in self.order and not self.b.folders_only:
+            a, b = sorted((self.order.index(self.anchor), self.order.index(iid)))
+            tree.selection_set(self.order[a:b + 1])
+        elif cmd and not self.b.folders_only:
+            (tree.selection_remove if iid in tree.selection() else tree.selection_add)(iid)
+            self.anchor = iid
+        elif iid in tree.selection() and len(tree.selection()) > 1:
+            self._press["keep"] = True           # may be the start of dragging several items
+        else:
+            tree.selection_set(iid)
+            self.anchor = iid
+        tree.focus(iid)
+
+    def _release(self, _e):
+        info, self._press = self._press, None
+        if info and info["keep"] and not info["dragged"] and info["iid"]:
+            self.b.tree.selection_set(info["iid"])
+            self.anchor = info["iid"]
+
+    def _drag(self, e):
+        info = self._press
+        b = self.b
+        if not info or info["dragged"] or b.folders_only or b.key != "phone" or not b.side.ready():
+            return
+        if abs(e.x - info["x"]) + abs(e.y - info["y"]) < 10 or info["iid"] not in b.tree.selection():
+            return
+        entries = b.selected()
+        if entries:
+            info["dragged"] = True
+            self.app.begin_drag_out(entries)
+
+    def _double(self, e):
+        iid = self.at(e.x, e.y)
+        if iid:
+            self.b.tree.selection_set(iid)
+            self.b.open_selected()
+
+    def _context(self, e):
+        if self.b.folders_only:
+            return "break"
+        iid = self.at(e.x, e.y)
+        if iid and iid not in self.b.tree.selection():
+            self.b.tree.selection_set(iid)
+        self.app.context_menu(self.b, e.x_root, e.y_root)
+        return "break"
+
+    def _arrow(self, step, e):
+        if not self.order:
+            return "break"
+        tree = self.b.tree
+        current = tree.focus() if tree.focus() in self.order else (tree.selection() or [None])[0]
+        if current not in self.order:
+            nxt = 0
+        else:
+            i = self.order.index(current)
+            nxt = i + step[0] * self.cols + step[1]
+            nxt = min(max(nxt, 0), len(self.order) - 1)
+        iid = self.order[nxt]
+        if e.state & 0x0001 and self.anchor in self.order and not self.b.folders_only:
+            a, b = sorted((self.order.index(self.anchor), nxt))
+            tree.selection_set(self.order[a:b + 1])
+        else:
+            tree.selection_set(iid)
+            self.anchor = iid
+        tree.focus(iid)
+        self.see(iid)
         return "break"
 
 
@@ -1353,7 +1953,7 @@ class TransferCard(tk.Frame):
         S = C["surface"]
         outer, inner = card(self)
         outer.pack(fill="x")
-        body = tk.Frame(inner, bg=S, padx=24, pady=20)
+        body = self._body = tk.Frame(inner, bg=S, padx=24, pady=20)
         body.pack(fill="x")
         top = tk.Frame(body, bg=S)
         top.pack(fill="x")
@@ -1389,6 +1989,10 @@ class TransferCard(tk.Frame):
         self.qlabel = label(qrow, "", "small", "text2", bg=S, anchor="w")
         self.qlabel.pack(side="left", fill="x", expand=True)
         self._qtext = None
+        # with nothing copying, the card shrinks to its top line
+        self._parts = [(self.bar, dict(fill="x", pady=(18, 12))), (row, dict(fill="x")),
+                       (self.now, dict(fill="x", pady=(10, 0))), (qrow, dict(fill="x", pady=(8, 0)))]
+        self._compact = False
         self.mode = "idle"
         self.idle()
 
@@ -1400,6 +2004,21 @@ class TransferCard(tk.Frame):
 
     def _set(self, mode, glyph, title, sub, pct, stats, now, fraction, main=None, cancel=False):
         key = (mode, glyph, title, sub, pct, stats, now, main, cancel)
+        compact = mode == "idle"
+        if compact != self._compact:
+            self._compact = compact
+            self._body.configure(pady=12 if compact else 20)
+            area = getattr(self.app, "hist_card_area", None)
+            if area is not None:
+                if compact:
+                    area.pack_forget()
+                else:
+                    area.pack(fill="x", pady=(14, 0), before=self.app.hist_list_outer)
+            for widget, opts in self._parts:
+                if compact:
+                    widget.pack_forget()
+                else:
+                    widget.pack(**opts)
         if key != self._last:
             self._last = key
             self.mode = mode
@@ -1432,7 +2051,7 @@ class TransferCard(tk.Frame):
 
     def idle(self):
         self._set("idle", "swap", "No copy in progress",
-                  "When you copy files, their live progress appears here.", "", "", "", 0.0)
+                  "Copies you start show their live progress here, with pause and cancel.", "", "", "", 0.0)
         self._queue()
 
     def show(self, job):
@@ -2162,6 +2781,8 @@ class App:
         self._card_reset = None
         self.queue = queue.Queue()
         self.cache = Path(tempfile.mkdtemp(prefix="phonecopy-cache-"))
+        self.thumbs = Thumbs(self)
+        self.show_preview = tk.BooleanVar(value=self.settings.get("preview", True))
         self.phone_state = "unknown"
         self._wifi_hint = None        # the phone last connected over Wi-Fi: reconnect to it when it drops
         self._checking = False
@@ -2264,6 +2885,8 @@ class App:
         self.main.outer.grid(row=0, column=0, sticky="nsew")
         self.preview = Preview(self, body)
         self.preview.outer.grid(row=0, column=1, sticky="ns", padx=(16, 0))
+        if not self.show_preview.get():
+            self.preview.outer.grid_remove()
 
         # History: a one-line bar here; the full table opens in its own window so it can never
         # squeeze the file list or the preview
@@ -2339,6 +2962,8 @@ class App:
         g.add_command(label="Refresh   ⌘R", command=self.refresh_main)
         bar.add_cascade(label="Go", menu=g)
         v = tk.Menu(bar, tearoff=0)
+        self.build_view_menu(v, self.main, menubar=True)
+        v.add_separator()
         v.add_command(label="Transfer History   ⌘H", command=self.toggle_history)
         v.add_separator()
         self.appearance = tk.StringVar(value=self.settings.get("appearance", "auto"))
@@ -2347,6 +2972,54 @@ class App:
             v.add_radiobutton(label=text, variable=self.appearance, value=value, command=self.set_appearance)
         bar.add_cascade(label="View", menu=v)
         self.root.config(menu=bar)
+
+    def build_view_menu(self, m, browser, menubar=False):
+        """The view choices, shared by the View menu and the options button above the file list."""
+        b = browser
+        m.add_radiobutton(label="as List   ⌃⌘1", variable=b.view, value="list", command=lambda: b.set_view("list"))
+        m.add_radiobutton(label="as Grid   ⌃⌘2", variable=b.view, value="grid", command=lambda: b.set_view("grid"))
+        sizes = tk.Menu(m, tearoff=0)
+        for key, text in (("s", "Small"), ("m", "Medium"), ("l", "Large")):
+            sizes.add_radiobutton(label=text, variable=b.tile, value=key, command=lambda k=key: b.set_tile(k))
+        sizes.add_separator()
+        sizes.add_command(label="Bigger   ⌘+", command=lambda: b.set_tile("+"))
+        sizes.add_command(label="Smaller   ⌘−", command=lambda: b.set_tile("-"))
+        m.add_cascade(label="Grid Icon Size", menu=sizes)
+        m.add_separator()
+        sort = tk.Menu(m, tearoff=0)
+        for key, text in (("name", "Name"), ("kind", "Kind"), ("size", "Size"), ("modified", "Date Modified")):
+            sort.add_radiobutton(label=text, variable=b.sort_var, value=key, command=lambda k=key: b.set_sort(k))
+        sort.add_separator()
+        sort.add_radiobutton(label="Ascending", variable=b.desc, value=False, command=lambda: b.set_sort(descending=False))
+        sort.add_radiobutton(label="Descending", variable=b.desc, value=True, command=lambda: b.set_sort(descending=True))
+        sort.add_separator()
+        sort.add_checkbutton(label="Folders First", variable=b.folders_first,
+                             command=lambda: (b._save_view(), b.render(keep_selection=True)))
+        m.add_cascade(label="Sort By", menu=sort)
+        show = tk.Menu(m, tearoff=0)
+        for key, (text, _kinds) in SHOW_KINDS.items():
+            show.add_radiobutton(label=text, variable=b.show_kind, value=key, command=lambda k=key: b.set_show(k))
+        m.add_cascade(label="Show", menu=show)
+        m.add_separator()
+        m.add_checkbutton(label="Hidden Files", variable=b.hidden, command=b.refresh)
+        m.add_checkbutton(label="Preview Panel   ⌃⌘P", variable=self.show_preview, command=self.apply_preview)
+        return m
+
+    def toggle_preview(self):
+        self.show_preview.set(not self.show_preview.get())
+        self.apply_preview()
+
+    def apply_preview(self):
+        on = self.show_preview.get()
+        if on:
+            self.preview.outer.grid()
+            self._on_select(self.main)
+        else:
+            self.preview.outer.grid_remove()
+            self.preview.player.stop()
+        self.settings["preview"] = on
+        save_json(core.SETTINGS_FILE, self.settings)
+        self.set_status("Preview panel shown." if on else "Preview panel hidden. Turn it back on with ⌃⌘P.")
 
     def _keys(self):
         r = self.root
@@ -2372,8 +3045,13 @@ class App:
                 ("1", lambda: self.main.set_side("mac"), True),
                 ("2", lambda: self.main.set_side("phone"), True),
                 ("C", self.copy_to, True),
+                ("equal", lambda: self.main.set_tile("+"), True), ("plus", lambda: self.main.set_tile("+"), True),
+                ("minus", lambda: self.main.set_tile("-"), True),
             ):
                 r.bind_all(f"<{mod}-{seq}>", wrap(fn, text_ok))
+        for seq, fn in (("1", lambda: self.main.set_view("list")), ("2", lambda: self.main.set_view("grid")),
+                        ("p", self.toggle_preview)):
+            r.bind_all(f"<Control-Command-Key-{seq}>", wrap(fn, True))
 
     # ----- general -----
 
@@ -2426,7 +3104,8 @@ class App:
 
     def _on_select(self, browser):
         if browser is self.main:
-            self.preview.show(browser.key, browser.selected())
+            if self.show_preview.get():          # a hidden preview doesn't load anything
+                self.preview.show(browser.key, browser.selected())
             self._sync_buttons()
 
     def _sync_buttons(self):
@@ -2815,8 +3494,14 @@ class App:
                 widget = self.root.winfo_containing(self.root.winfo_rootx() + int(x), self.root.winfo_rooty() + int(y))
             except (KeyError, tk.TclError):
                 widget = None
+            rid = None
             if widget is browser.tree:
                 rid = browser.tree.identify_row(int(y) - browser.tree.winfo_rooty() + self.root.winfo_rooty())
+            elif browser.grid is not None and widget is browser.grid.canvas:
+                g = browser.grid.canvas
+                rid = browser.grid.at(self.root.winfo_rootx() + int(x) - g.winfo_rootx(),
+                                      self.root.winfo_rooty() + int(y) - g.winfo_rooty())
+            if rid:
                 entry = browser.rows.get(rid)
                 if entry and entry["is_dir"] and not browser._loading:
                     folder, row = entry["path"], rid
@@ -2831,6 +3516,8 @@ class App:
                 tags = tuple(t for t in tree.item(rid, "tags") if t != "drop")
                 tree.item(rid, tags=tags + ("drop",) if add else tags)
         self._drop_row = row
+        if self.main.grid is not None:
+            self.main.grid.mark_drop(row)
 
     # macOS calls these three from inside Tk's own event loop. They must NOT call Tk (tkinter would corrupt
     # its thread bookkeeping and crash on the next event), so they only note what happened and let the
@@ -3104,57 +3791,349 @@ class App:
 
     # ----- history -----
 
+    HIST_SCOPES = [("all", "All", "swap"), ("to_phone", "To phone", "send"), ("to_mac", "To Mac", "download"),
+                   ("failed", "Failed", "alert")]
+
     def _build_history_window(self):
         win = self.hist_win = tk.Toplevel(self.root)
         win.title("Transfer history")
         win.configure(bg=C["bg"])
-        win.geometry("1060x720+110+60")
-        win.minsize(780, 560)
+        win.geometry("1240x820+90+50")
+        win.minsize(980, 640)
         win.withdraw()
         win.protocol("WM_DELETE_WINDOW", win.withdraw)
         win.bind("<Escape>", lambda _e: win.withdraw())
-        top = tk.Frame(win, bg=C["surface"])
+        S = C["surface"]
+
+        # header
+        top = tk.Frame(win, bg=S)
         top.pack(fill="x")
-        row = tk.Frame(top, bg=C["surface"])
-        row.pack(fill="x", padx=22, pady=14)
-        label(row, "Transfer history", "h2").pack(side="left")
-        label(row, "Double-click a row to find the file", "small", "muted").pack(side="left", padx=14)
-        self.hist_clear = kit.Btn(row, text="Clear", kind="ghost", size="sm", command=self.clear_history,
-                                  bg=C["surface"])
+        row = tk.Frame(top, bg=S)
+        row.pack(fill="x", padx=24, pady=16)
+        mark = tk.Canvas(row, width=40, height=40, bg=S, bd=0, highlightthickness=0)
+        kit.round_rect(mark, 0, 0, 40, 40, 11, fill=C["accent_soft"], outline="")
+        kit.draw_glyph(mark, "clock", 20, 20, 20, C["accent"])
+        mark.pack(side="left", padx=(0, 14))
+        titles = tk.Frame(row, bg=S)
+        titles.pack(side="left")
+        label(titles, "Transfer history", "h3", bg=S).pack(anchor="w")
+        label(titles, "Everything copied between this Mac and your phone", "small", "muted", bg=S).pack(anchor="w")
+        self.hist_clear = kit.Btn(row, text="Clear history", glyph="trash", kind="ghost", size="sm",
+                                  command=self.clear_history, bg=S)
         self.hist_clear.pack(side="right")
-        self.hist_filter = kit.Field(row, placeholder="Filter history", glyph="search", clearable=True,
-                                     on_change=self._show_history)
-        self.hist_filter.configure(width=280, height=36)
-        self.hist_filter.pack_propagate(False)
-        self.hist_filter.pack(side="right", padx=10)
+        self.hist_export = kit.Btn(row, text="Export CSV…", glyph="export", size="sm", command=self.export_history,
+                                   bg=S, tip="Save the history as a spreadsheet file")
+        self.hist_export.pack(side="right", padx=(0, 8))
         tk.Frame(win, bg=C["border"], height=1).pack(fill="x")
-        card_area = tk.Frame(win, bg=C["bg"])
-        card_area.pack(fill="x", padx=22, pady=(18, 0))
-        self.transfer_card = TransferCard(card_area, self)
+
+        content = tk.Frame(win, bg=C["bg"])
+        content.pack(fill="both", expand=True, padx=22, pady=(18, 18))
+
+        # summary tiles
+        stats = tk.Frame(content, bg=C["bg"])
+        stats.pack(fill="x")
+        self.hist_stats = {}
+        for i, (key, caption, glyph, tint) in enumerate((
+                ("count", "Transfers", "swap", "accent"), ("bytes", "Data copied", "download", "accent"),
+                ("rate", "Success rate", "check", "success"), ("failed", "Failed", "alert", "danger"))):
+            stats.columnconfigure(i, weight=1, uniform="stat")
+            tile = kit.StatTile(stats, caption, glyph, tint)
+            tile.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0 if i == 3 else 6))
+            self.hist_stats[key] = tile
+
+        # the live copy card only takes room while something is copying (or just finished)
+        self.hist_card_area = tk.Frame(content, bg=C["bg"])
+        self.transfer_card = TransferCard(self.hist_card_area, self)
         self.transfer_card.pack(fill="x")
-        label(win, "Earlier transfers", "small_b", "muted", bg=C["bg"], anchor="w").pack(fill="x", padx=24,
-                                                                                         pady=(18, 8))
-        tk.Frame(win, bg=C["border"], height=1).pack(fill="x")
-        wrap = tk.Frame(win, bg=C["surface"])
-        wrap.pack(fill="both", expand=True)
-        cols = ("time", "direction", "item", "size", "from", "to", "result")
-        self.hist_tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse",
+
+        # the list with its toolbar and the details panel
+        outer, box = card(content)
+        outer.pack(fill="both", expand=True, pady=(14, 0))
+        self.hist_list_outer = outer
+        bar = tk.Frame(box, bg=S)
+        bar.pack(fill="x", padx=16, pady=12)
+        self.hist_scope = kit.Segmented(bar, self.HIST_SCOPES, lambda _v: self._show_history(), value="all", bg=S)
+        self.hist_scope.pack(side="left")
+        self.hist_filter = kit.Field(bar, placeholder="Search by name or folder", glyph="search", clearable=True,
+                                     on_change=self._show_history)
+        self.hist_filter.configure(width=300, height=36)
+        self.hist_filter.pack_propagate(False)
+        self.hist_filter.pack(side="right")
+        tk.Frame(box, bg=C["border"], height=1).pack(fill="x")
+        foot = tk.Frame(box, bg=S)
+        foot.pack(side="bottom", fill="x")
+        tk.Frame(foot, bg=C["border"], height=1).pack(fill="x")
+        self.hist_count = label(foot, "", "caption", "muted", bg=S, anchor="w")
+        self.hist_count.pack(fill="x", padx=16, pady=8)
+        body = tk.Frame(box, bg=S)
+        body.pack(fill="both", expand=True)
+
+        self.hist_detail = tk.Frame(body, bg=C["surface2"], width=330)
+        self.hist_detail.pack(side="right", fill="y")
+        self.hist_detail.pack_propagate(False)
+        tk.Frame(body, bg=C["border"], width=1).pack(side="right", fill="y")
+        self._build_history_detail(self.hist_detail)
+
+        wrap = tk.Frame(body, bg=S)
+        wrap.pack(side="left", fill="both", expand=True)
+        cols = ("status", "direction", "size", "to", "time")
+        self.hist_tree = ttk.Treeview(wrap, columns=cols, show="tree headings", selectmode="browse",
                                       style="Hist.Treeview")
-        widths = {"time": 105, "direction": 110, "item": 200, "size": 85, "from": 190, "to": 190, "result": 120}
-        for c in cols:
-            self.hist_tree.heading(c, text=c.capitalize(), anchor="w")
-            self.hist_tree.column(c, width=widths[c], minwidth=60, anchor="w", stretch=c in ("item", "from", "to"))
+        self.hist_tree.heading("#0", text="Name", anchor="w")
+        self.hist_tree.column("#0", width=300, minwidth=180, stretch=True)
+        for c, text, width, anchor in (("status", "Result", 120, "w"), ("direction", "Direction", 120, "w"),
+                                       ("size", "Size", 90, "e"), ("to", "Copied to", 180, "w"),
+                                       ("time", "Time", 70, "w")):
+            self.hist_tree.heading(c, text=text, anchor=anchor)
+            self.hist_tree.column(c, width=width, minwidth=60, anchor=anchor, stretch=c == "to")
         self.hist_tree.tag_configure("fail", foreground=C["danger"])
-        hs = kit.Scrollbar(wrap, command=self.hist_tree.yview, bg=C["surface"])
+        self.hist_tree.tag_configure("skip", foreground=C["muted"])
+        self.hist_tree.tag_configure("day", font=F["caption_b"], foreground=C["muted"], background=C["surface2"])
+        hs = kit.Scrollbar(wrap, command=self.hist_tree.yview, bg=S)
         self.hist_tree.configure(yscrollcommand=hs.set)
         hs.pack(side="right", fill="y")
         self.hist_tree.pack(side="left", fill="both", expand=True)
-        self.hist_empty = label(wrap, "", "small", "muted")
+        self.hist_empty = kit.EmptyState(wrap, bg=S)
+        self.hist_tree.bind("<<TreeviewSelect>>", lambda _e: self._show_history_detail())
         self.hist_tree.bind("<Double-1>", lambda _e: self.locate_history())
         self.hist_tree.bind("<Return>", lambda _e: self.locate_history())
         for seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
             self.hist_tree.bind(seq, self._history_menu)
         self.hist_rows = {}
+
+    def _build_history_detail(self, panel):
+        P = C["surface2"]
+        self.hd_none = label(panel, "Select a transfer to see\nwhere it went and open it.", "small", "muted", bg=P,
+                             justify="center")
+        self.hd_none.place(relx=0.5, rely=0.4, anchor="center")
+        box = self.hd_box = tk.Frame(panel, bg=P)
+        head = tk.Frame(box, bg=P)
+        head.pack(fill="x")
+        self.hd_icon = tk.Label(head, bg=P, bd=0)
+        self.hd_icon.pack(side="left", padx=(0, 12))
+        self.hd_name = label(head, "", "h2", bg=P, anchor="w", justify="left", wraplength=230)
+        self.hd_name.pack(side="left", fill="x", expand=True)
+        self.hd_pill = label(box, "", "caption_b", padx=10, pady=3)
+        self.hd_pill.pack(anchor="w", pady=(12, 14))
+        self.hd_locate = kit.Btn(box, text="Show in Phone Copy", glyph="arrow_right", kind="primary", size="sm",
+                                 command=self.locate_history, bg=P)
+        self.hd_locate.pack(anchor="w")
+        actions = tk.Frame(box, bg=P)
+        actions.pack(fill="x", pady=(8, 18))
+        self.hd_finder = kit.Btn(actions, text="Show in Finder", glyph="external", size="sm", bg=P,
+                                 command=lambda: self._history_action("finder"))
+        self.hd_finder.pack(side="left", padx=(0, 8))
+        self.hd_path = kit.Btn(actions, text="Copy path", glyph="copy", size="sm", bg=P,
+                               command=lambda: self._history_action("path"))
+        self.hd_path.pack(side="left")
+        fields = tk.Frame(box, bg=P)
+        fields.pack(fill="x")
+        self.hd_fields = {}
+        for key, text in (("direction", "Direction"), ("size", "Size"), ("when", "Date"), ("from", "From"),
+                          ("to", "Copied to"), ("detail", "Why it failed")):
+            r = tk.Frame(fields, bg=P)
+            r.pack(fill="x", pady=(0, 9))
+            label(r, text.upper(), "caption_b", "muted", bg=P, anchor="w").pack(fill="x")
+            v = label(r, "", "small", "text", bg=P, anchor="w", justify="left", wraplength=284)
+            v.pack(fill="x", pady=(1, 0))
+            self.hd_fields[key] = (r, v)
+        self.hd_remove = kit.Btn(box, text="Remove from history", glyph="trash", kind="ghost", size="sm", bg=P,
+                                 command=lambda: self._history_action("remove"))
+        self.hd_remove.pack(anchor="w", pady=(6, 0))
+
+    def _selected_history(self):
+        sel = self.hist_tree.selection()
+        return self.hist_rows.get(sel[0]) if sel else None
+
+    def _history_action(self, what):
+        h = self._selected_history()
+        if not h:
+            return
+        key = self._hist_side_key(h)
+        full = self.sides[key].join(h["to"], h["item"])
+        if what == "finder" and key == "mac":
+            subprocess.Popen(["open", "-R", full])
+        elif what == "path":
+            self.copy_path(full)
+        elif what == "remove":
+            self._remove_history(h)
+
+    @staticmethod
+    def _hist_status(h):
+        """(short result, tone) for one history entry; tone is ok, skip or fail."""
+        text = h.get("result") or ""
+        if not h.get("ok", True):
+            return "Failed", "fail"
+        if text.startswith("↷"):
+            return "Skipped", "skip"
+        if "Replaced" in text:
+            return "Replaced", "ok"
+        if "Kept both" in text:
+            return "Kept both", "ok"
+        return "Copied", "ok"
+
+    @staticmethod
+    def _hist_kind(h):
+        """File kind for the icon. Older entries don't say whether they were folders: no extension means folder."""
+        is_dir = h["is_dir"] if "is_dir" in h else not os.path.splitext(h["item"])[1]
+        return file_kind(h["item"], is_dir)
+
+    def _hist_scope_match(self, h):
+        scope = self.hist_scope.get()
+        if scope == "failed":
+            return not h.get("ok", True)
+        if scope in ("to_phone", "to_mac"):
+            return self._hist_side_key(h) == ("phone" if scope == "to_phone" else "mac")
+        return True
+
+    def _show_history(self):
+        tree = self.hist_tree
+        keep = self._selected_history()
+        tree.delete(*tree.get_children())
+        term = self.hist_filter.text.lower()
+        self.hist_rows = {}
+        n = 0
+        days = {}
+        today = dt.date.today()
+        for h in self.history:
+            if not self._hist_scope_match(h):
+                continue
+            if term and not any(term in str(h.get(k, "")).lower() for k in ("item", "from", "to", "direction", "result")):
+                continue
+            try:
+                when = dt.datetime.strptime(h["time"], "%Y-%m-%d %H:%M:%S")
+            except (ValueError, KeyError):
+                when = None
+            day = when.date() if when else None
+            if day not in days:
+                if day == today:
+                    title = "Today"
+                elif day == today - dt.timedelta(days=1):
+                    title = "Yesterday"
+                elif day is None:
+                    title = "Earlier"
+                else:
+                    title = day.strftime("%A, %d %B %Y") if day.year != today.year else day.strftime("%A, %d %B")
+                days[day] = [tree.insert("", "end", text="  " + title, open=True, tags=("day",)), title, 0]
+            parent = days[day]
+            parent[2] += 1
+            status, tone = self._hist_status(h)
+            mark = {"ok": "✓", "skip": "–", "fail": "✕"}[tone]
+            kind = self._hist_kind(h)
+            icon = kit.file_icon(kind, 20)
+            values = (f"{mark}  {status}", h.get("direction", ""), fmt_size(h["size"]) if h.get("size") else "—",
+                      short_path(h.get("to", ""), 2), when.strftime("%H:%M") if when else "")
+            opts = {"image": icon} if icon is not None else {}
+            iid = tree.insert(parent[0], "end", text="  " + h["item"], values=values,
+                              tags=() if tone == "ok" else (tone,), **opts)
+            self.hist_rows[iid] = h
+            n += 1
+            if h is keep:
+                tree.selection_set(iid)
+                tree.see(iid)
+        for parent_id, title, count in days.values():
+            tree.item(parent_id, text=f"  {title}  ·  {count} {'transfer' if count == 1 else 'transfers'}")
+        if n:
+            self.hist_empty.place_forget()
+        else:
+            if self.history:
+                self.hist_empty.set("search", "No matching transfers", "Try another word or show all transfers.")
+            else:
+                self.hist_empty.set("clock", "No transfers yet", "Everything you copy appears here, newest first.")
+            self.hist_empty.place(relx=0.5, rely=0.45, anchor="center")
+        total = len(self.history)
+        self.hist_count.configure(text=(f"Showing {n} of {total} transfers" if n != total else
+                                        f"{total} {'transfer' if total == 1 else 'transfers'}")
+                                  + f"   ·   History keeps the latest {core.HISTORY_LIMIT}   ·   "
+                                    "Double-click a transfer to open its folder")
+        self._update_history_stats()
+        self._show_history_detail()
+        # one-line summary shown in the main window
+        if self.history:
+            h = self.history[0]
+            ok = h.get("ok", True)
+            more = f"  ·  {len(self.history)} in total" if len(self.history) > 1 else ""
+            self.hist_summary.configure(
+                text=f"Latest: {h['item']}  ·  {h['direction']}  ·  {'Done' if ok else 'Failed'}{more}",
+                fg=C["muted"] if ok else C["danger"])
+        else:
+            self.hist_summary.configure(text="No transfers yet", fg=C["muted"])
+
+    def _update_history_stats(self):
+        hist = self.history
+        ok = [h for h in hist if h.get("ok", True) and not (h.get("result") or "").startswith("↷")]
+        failed = [h for h in hist if not h.get("ok", True)]
+        done = len(ok) + len(failed)
+        st = self.hist_stats
+        st["count"].set(f"{len(hist):,}")
+        st["bytes"].set(fmt_size(sum(h.get("size") or 0 for h in ok)) if ok else "0 B")
+        st["rate"].set(f"{100 * len(ok) / done:.0f}%" if done else "—",
+                       colour=C["success"] if done and not failed else None)
+        st["failed"].set(f"{len(failed):,}", colour=C["danger"] if failed else None)
+
+    def _show_history_detail(self):
+        h = self._selected_history()
+        if not h:
+            self.hd_box.place_forget()
+            self.hd_none.place(relx=0.5, rely=0.4, anchor="center")
+            return
+        self.hd_none.place_forget()
+        self.hd_box.place(x=22, y=22, width=286)
+        key = self._hist_side_key(h)
+        icon = kit.file_icon(self._hist_kind(h), 40)
+        if icon is not None:
+            self.hd_icon.configure(image=icon)
+            self.hd_icon.image = icon
+        self.hd_name.configure(text=h["item"])
+        status, tone = self._hist_status(h)
+        soft, tint = {"ok": ("success_soft", "success"), "skip": ("hover", "muted"),
+                      "fail": ("danger_soft", "danger")}[tone]
+        self.hd_pill.configure(text={"ok": "✓  ", "skip": "–  ", "fail": "✕  "}[tone] + status,
+                               bg=C[soft], fg=C[tint])
+        try:
+            when = dt.datetime.strptime(h["time"], "%Y-%m-%d %H:%M:%S").strftime("%A, %d %B %Y  ·  %H:%M")
+        except (ValueError, KeyError):
+            when = h.get("time", "")
+        detail = (h.get("result") or "").lstrip("✓✕↷ ").strip()
+        values = {"direction": h.get("direction", ""), "size": fmt_size(h["size"]) if h.get("size") else "—",
+                  "when": when, "from": h.get("from", ""), "to": h.get("to", ""),
+                  "detail": detail if tone == "fail" else ""}
+        for k, (row, value) in self.hd_fields.items():
+            value.configure(text=values[k] or "—")
+            if k == "detail":                        # only failed copies have a reason; it is the last row
+                if values[k]:
+                    row.pack(fill="x", pady=(0, 9))
+                else:
+                    row.pack_forget()
+        can_find = tone != "fail" and not (key == "phone" and not self.sides["phone"].ready())
+        self.hd_locate.configure(state="normal" if can_find else "disabled")
+        self.hd_finder.configure(visible=key == "mac", state="normal" if tone != "fail" else "disabled")
+
+    def export_history(self):
+        if not self.history:
+            return self.set_status("History is empty, so there is nothing to export.", error=True)
+        from tkinter import filedialog
+        import csv
+        path = filedialog.asksaveasfilename(
+            parent=self.hist_win, title="Export transfer history", defaultextension=".csv",
+            initialdir=str(Path.home() / "Desktop"),
+            initialfile=f"Phone Copy history {dt.date.today():%Y-%m-%d}.csv",
+            filetypes=[("CSV spreadsheet", "*.csv")])
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["Date", "Time", "Name", "Result", "Direction", "Size (bytes)", "From", "To", "Details"])
+                for h in self.history:
+                    date, _, clock = (h.get("time") or "").partition(" ")
+                    status, tone = self._hist_status(h)
+                    w.writerow([date, clock, h["item"], status, h.get("direction", ""), h.get("size") or "",
+                                h.get("from", ""), h.get("to", ""),
+                                (h.get("result") or "").lstrip("✓✕↷ ") if tone == "fail" else ""])
+        except OSError as exc:
+            return messagebox.showerror("Could not export", str(exc), parent=self.hist_win)
+        self.set_status(f"Exported {len(self.history)} transfers to {short_path(path, 2)}.")
 
     def toggle_history(self):
         win = self.hist_win
@@ -3181,6 +4160,7 @@ class App:
             self.history.insert(0, {
                 "time": now, "direction": direction, "src_side": src_key, "dst_side": dst_key,
                 "item": r["saved_as"], "from": src_dir, "to": dest_dir, "ok": r["ok"], "size": r.get("bytes"),
+                "is_dir": bool(r.get("is_dir")),
                 "result": text,
             })
         del self.history[core.HISTORY_LIMIT:]
@@ -3214,40 +4194,6 @@ class App:
         else:
             self.set_status(f"Copied {done} item{'s' if done != 1 else ''} ({direction}){extras}.")
 
-    def _show_history(self):
-        self.hist_tree.delete(*self.hist_tree.get_children())
-        term = self.hist_filter.text.lower()
-        self.hist_rows = {}
-        n = 0
-        for h in self.history:
-            result = h["result"] if h["result"][:1] in "✓✕↷" else (
-                "✓ Done" if h.get("ok", True) else "✕ " + h["result"])
-            values = (self._hist_time(h["time"]), h["direction"], h["item"],
-                      fmt_size(h["size"]) if h.get("size") else "—", short_path(h["from"], 3),
-                      short_path(h["to"], 3), result)
-            if term and not any(term in str(v).lower() for v in values):
-                continue
-            tags = [] if h.get("ok", True) else ["fail"]
-            iid = self.hist_tree.insert("", "end", values=values, tags=tags)
-            self.hist_rows[iid] = h
-            n += 1
-        if n:
-            self.hist_empty.place_forget()
-        else:
-            self.hist_empty.configure(text="No matching transfers." if term else
-                                      "No transfers yet. Everything you copy appears here.")
-            self.hist_empty.place(relx=0.5, rely=0.5, anchor="center")
-        # one-line summary shown while the drawer is closed
-        if self.history:
-            h = self.history[0]
-            ok = h.get("ok", True)
-            more = f"  ·  {len(self.history)} in total" if len(self.history) > 1 else ""
-            self.hist_summary.configure(
-                text=f"Latest: {h['item']}  ·  {h['direction']}  ·  {'Done' if ok else 'Failed'}{more}",
-                fg=C["muted"] if ok else C["danger"])
-        else:
-            self.hist_summary.configure(text="No transfers yet", fg=C["muted"])
-
     @staticmethod
     def _hist_time(text):
         try:
@@ -3272,7 +4218,7 @@ class App:
 
     def _history_menu(self, e):
         row = self.hist_tree.identify_row(e.y)
-        if not row:
+        if not row or row not in self.hist_rows:
             return "break"
         self.hist_tree.selection_set(row)
         h = self.hist_rows[row]

@@ -14,12 +14,23 @@ On the phone: enable USB debugging and tap **Allow** the first time.
 
 1. Choose **This Mac** or **Phone**, browse with the Places sidebar, breadcrumbs, filter box (Enter searches
    subfolders) and sortable columns.
-2. Click a file to preview it. Videos play inside the app, with a larger window behind the expand button.
-3. Select files and press **Copy to…** to choose the destination, or press **Copy**, go anywhere, **Paste here**.
-4. Watch a copy live in **History** (⌘H): a progress bar with percentage, size, speed and time left. **Pause** freezes the
+2. **List or grid:** the switch next to the filter box (⌃⌘1 / ⌃⌘2) shows the folder as a list or as a grid
+   of tiles with real thumbnails of photos and videos (and, on the Mac, PDFs and Office files). Thumbnails are
+   made in the background, the ones on screen first, and kept in `~/Library/Caches/com.phonecopy.app` so the
+   folder opens instantly next time. The options button beside it (also the **View** menu) has the icon size
+   (⌘+ / ⌘−), **Sort By** name, kind, size or date (ascending or descending, folders first or mixed), **Show**
+   only photos, videos, music, documents or archives, hidden files, and the preview panel (⌃⌘P). The choices
+   are remembered.
+3. Click a file to preview it. Videos play inside the app, with a larger window behind the expand button.
+4. Select files and press **Copy to…** to choose the destination, or press **Copy**, go anywhere, **Paste here**.
+5. **History** (⌘H) is a window of its own: totals at the top (transfers, data copied, success rate, failed),
+   the live copy while one runs, and every transfer grouped by day with tabs for All, To phone, To Mac and
+   Failed, and a search box. Selecting a transfer shows its details on the right (where it came from, where it
+   went, why it failed) with Show in Phone Copy, Show in Finder and Copy path. **Export CSV…** saves the whole
+   history as a spreadsheet file.
+   Watch a copy live there: a progress bar with percentage, size, speed and time left. **Pause** freezes the
    transfer and **Resume** carries on from the same point; **Cancel** removes the half-copied item. The same progress
    shows in the footer. Pausing isn't possible for copies inside the phone (they run on the phone).
-5. Every finished transfer is recorded below the progress card, with its size.
 6. **Same name already there:** you are asked whether to **Replace**, **Skip** or **Keep both** (the new one gets
    " copy" added to its name), with a side-by-side look at size and date and a switch to do the same for every other
    clash. Replace copies the new item next to the old one first and swaps it in only after it arrived, so a failed
@@ -43,6 +54,8 @@ On the phone: enable USB debugging and tap **Allow** the first time.
 | ⌘[ / ⌘↑ | Back / enclosing folder | ⌘F | Search |
 | ⌘N | New folder | ⌘H | History |
 | ⌘⌫ | Delete (Mac: Trash, phone: permanent) | ⌘R | Refresh |
+| ⌃⌘1 / ⌃⌘2 | List / grid view | ⌘+ / ⌘− | Bigger / smaller grid icons |
+| ⌃⌘P | Show or hide the preview | | |
 
 **View › Appearance** switches between Match System, Light and Dark (applies after a restart).
 
@@ -56,7 +69,7 @@ On the phone: enable USB debugging and tap **Allow** the first time.
 | `core.py` | adb access, the Mac and Phone sides, copying, video probing (no UI code) |
 | `test_phone_copy.py` | Self-test: contrast, clipping, every feature on the Mac, and on the phone if connected |
 
-Run the checks with `python3 test_phone_copy.py` (or one group: `core`, `layout`, `mac`, `progress`, `dnd`, `conflicts`, `reconnect`, `loading`, `video`, `phone`).
+Run the checks with `python3 test_phone_copy.py` (or one group: `core`, `layout`, `mac`, `progress`, `dnd`, `conflicts`, `views`, `reconnect`, `loading`, `video`, `phone`).
 They use temporary settings and history and clean up after themselves.
 
 ## Making the Mac app

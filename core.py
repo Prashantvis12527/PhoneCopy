@@ -146,11 +146,16 @@ def list_devices():
     if shutil.which(ADB) is None and not os.path.isfile(ADB):
         raise RuntimeError("adb was not found. Install it with:  brew install android-platform-tools")
     rc, out, err = adb("devices", "-l", timeout=10)
-    if rc == -1 and "Timed out" in err:
-        restart_adb()                 # the adb service stopped answering; a fresh one answers at once
-        rc, out, err = adb("devices", "-l", timeout=20)
     if rc != 0:
-        raise RuntimeError(friendly_error(err or out, "adb is not working"))
+        restart_adb()                 # the adb service is stuck or broken; a fresh one answers at once
+        for attempt in range(3):      # (a service that is still starting can drop the first question)
+            rc, out, err = adb("devices", "-l", timeout=20)
+            if rc == 0:
+                break
+            time.sleep(1)
+    if rc != 0:
+        detail = [l.strip() for l in (err or out).splitlines() if l.strip()]
+        raise RuntimeError("adb isn't responding" + (f": {detail[-1]}" if detail else "."))
     found = []
     for line in out.splitlines()[1:]:
         parts = line.split()
@@ -377,6 +382,39 @@ def make_thumbnail(local, outdir, size):
     return out if os.path.exists(out) else None
 
 
+def grid_thumbnail(source, kind, out, size, local=True):
+    """Write a small PNG picture of an image or video (a local path or a web address) to `out`,
+    at least `size` pixels on its short side. Returns `out`, or None when no picture could be made."""
+    tmp = out + ".part.png"
+    if FFMPEG:
+        scale = f"scale={size}:{size}:force_original_aspect_ratio=increase"
+        tries = [["-ss", "1", "-i", source], ["-i", source]] if kind == "video" else [["-i", source]]
+        for args in tries:
+            rc, _, _ = run([FFMPEG, "-v", "error", "-y", *args, "-frames:v", "1", "-vf", scale, "-f", "image2",
+                            "-c:v", "png", tmp], timeout=30)
+            if rc == 0 and os.path.exists(tmp) and os.path.getsize(tmp):
+                os.replace(tmp, out)
+                return out
+    if local and kind == "image":             # HEIC and other formats ffmpeg can't read: macOS's own tool
+        rc, _, _ = run(["sips", "-s", "format", "png", "-Z", str(size * 2), source, "--out", tmp], timeout=40)
+        if rc == 0 and os.path.exists(tmp):
+            os.replace(tmp, out)
+            return out
+    if local and kind in ("doc", "sheet", "slides"):  # PDFs, Office files: Quick Look draws the first page
+        folder = out + ".ql"
+        made = make_thumbnail(source, folder, size * 2)
+        if made:
+            os.replace(made, out)
+            shutil.rmtree(folder, ignore_errors=True)
+            return out
+        shutil.rmtree(folder, ignore_errors=True)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    return None
+
+
 FFMPEG, FFPROBE, FFPLAY = (find_tool(n) for n in ("ffmpeg", "ffprobe", "ffplay"))
 CAN_PLAY_VIDEO = bool(FFMPEG and FFPROBE and FFPLAY)
 VIDEO_EXTS = CATEGORIES["video"][2]
@@ -600,14 +638,23 @@ def restart_adb():
     that is stuck reconnecting to a phone that went away answers nothing at all. A stuck one ignores
     "kill-server", so whatever still holds adb's port afterwards is stopped directly."""
     adb("kill-server", timeout=3)
-    rc, out, _ = run(["lsof", "-ti", "tcp:5037", "-sTCP:LISTEN"], timeout=5)
-    for pid in out.split():
-        try:
-            os.kill(int(pid), signal.SIGKILL)
-        except (ValueError, OSError):
-            pass
-    time.sleep(0.3)
-    adb("start-server", timeout=30)
+    end = time.monotonic() + 5
+    while time.monotonic() < end:           # stop whatever still holds the port, until it is free
+        rc, out, _ = run(["lsof", "-ti", "tcp:5037", "-sTCP:LISTEN"], timeout=5)
+        pids = out.split()
+        if not pids:
+            break
+        for pid in pids:
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except (ValueError, OSError):
+                pass
+        time.sleep(0.3)
+    for _ in range(2):
+        rc, _, _ = adb("start-server", timeout=30)
+        if rc == 0:
+            break
+        time.sleep(1)
 
 
 def wifi_pair(address, secret, any_secret=False):

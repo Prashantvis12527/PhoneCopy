@@ -60,9 +60,9 @@ def test_core():
     check("Wi-Fi pairing rejects a short code in plain words", not ok and "6 digits" in msg)
     ok, msg = core.wifi_pair("192.168.1.20:37215", "12")
     check("pairing needs a 6-digit code unless it is a QR password", not ok and "6 digits" in msg)
-    line = "11:34:23.313  Add        2  11 local.               _adb-tls-pairing._tcp. adb-UOPNJVYLSGROTSTW-kGdpv4"
+    line = "11:34:23.313  Add        2  11 local.               _adb-tls-pairing._tcp. adb-ABCDE12345FGHIJK-kGdpv4"
     m = core.Bonjour.ADD_RE.search(line)
-    check("Bonjour announcement line is understood", bool(m) and m.groups() == ("Add", "pairing", "adb-UOPNJVYLSGROTSTW-kGdpv4"))
+    check("Bonjour announcement line is understood", bool(m) and m.groups() == ("Add", "pairing", "adb-ABCDE12345FGHIJK-kGdpv4"))
     m = core.Bonjour.AT_RE.search("x._adb-tls-connect._tcp.local. can be reached at Android.local.:36639 (interface 11)")
     check("Bonjour address line is understood", bool(m) and m.groups() == ("Android.local.", "36639"))
     try:
@@ -101,7 +101,7 @@ def test_core():
         check("a failed pairing is retried once after restarting adb", ok and calls == ["pair", "restart", "pair"], str(calls))
     finally:
         core.adb, core.restart_adb = real_adb, real_restart
-    check("wireless names are recognised", core.is_wifi("192.168.1.5:5555") and core.is_wifi("adb-X-y._adb-tls-connect._tcp") and not core.is_wifi("UOPNJVYLSGROTSTW"))
+    check("wireless names are recognised", core.is_wifi("192.168.1.5:5555") and core.is_wifi("adb-X-y._adb-tls-connect._tcp") and not core.is_wifi("ABCDE12345FGHIJK"))
     check("unique_name counts up", core.unique_name("a.txt", {"a.txt", "a copy.txt"}) == "a copy 2.txt")
     check("fmt_size", core.fmt_size(1536) == "1.5 KB" and core.fmt_size(12) == "12 B")
     crumbs = core.PhoneSide().crumbs("/sdcard/DCIM/vid")
@@ -451,11 +451,11 @@ def test_mac(sample):
         check("history recorded the copies", len(h.app.history) >= 4 and all(x["ok"] for x in h.app.history))
         h.app.toggle_history()
         h.pump(0.6)
-        check("history table shows the entries", len(h.app.hist_tree.get_children()) >= 4)
+        check("history table shows the entries", len(h.app.hist_rows) >= 4)
         check("summary bar shows the latest transfer", "Latest:" in h.app.hist_summary.cget("text"), h.app.hist_summary.cget("text"))
         h.app.hist_filter.set_text("Notes")
         h.pump(0.5)
-        check("history filter works", 0 < len(h.app.hist_tree.get_children()) < len(h.app.history))
+        check("history filter works", 0 < len(h.app.hist_rows) < len(h.app.history))
         h.app.hist_filter.clear()
         row = next(i for i, x in h.app.hist_rows.items() if x["item"] == "Notes copy.txt")
         h.app.hist_tree.selection_set(row)
@@ -544,7 +544,7 @@ def test_progress(sample):
         same = all(open(it["path"], "rb").read() == open(out / it["name"], "rb").read() for it in items)
         check("copied files are identical", same)
         check("card shows the finished copy", "Copied 3 items" in card.title.cget("text") and card.pct.cget("text") == "100%")
-        sizes = [h.app.hist_tree.item(i, "values")[3] for i in h.app.hist_tree.get_children()]
+        sizes = [h.app.hist_tree.set(i, "size") for i in h.app.hist_rows]
         check("history records the size", sizes and all(s.endswith("MB") for s in sizes[:3]), str(sizes[:3]))
         check("no clipped controls with the progress card", not clipped_controls(h.app.hist_win, h.app),
               "; ".join(clipped_controls(h.app.hist_win, h.app)[:4]))
@@ -1197,6 +1197,148 @@ def test_phone(sample):
         h.close()
 
 
+def test_views(sample):
+    section("Grid view, view options and the History window")
+    h = Harness("light", sample)
+    try:
+        app, b = h.app, h.app.main
+        app.root.after_cancel(app._poll_job)
+        work = h.tmp / "views"
+        (work / "Sub").mkdir(parents=True)
+        ff = core.FFMPEG
+        if ff:
+            for i in range(3):
+                subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=s=640x480:d=1", "-frames:v", "1",
+                                str(work / f"IMG_{i}.jpg")], check=True)
+            subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=10", "-t", "2",
+                            "-pix_fmt", "yuv420p", str(work / "clip.mp4")], check=True)
+        (work / "notes.txt").write_text("hello")
+        (work / "song.mp3").write_bytes(b"x" * 50)
+        h.goto(str(work))
+        names = lambda: [b.rows[i]["name"] for i in b.tree.get_children()]
+        # grid view
+        b.set_view("grid")
+        h.pump(0.5)
+        g = b.grid
+        check("grid view shows one tile per item", len(g.tiles) == len(b.rows) == len(names()), f"{len(g.tiles)} {len(b.rows)}")
+        check("grid is in front of the list", g.frame.winfo_ismapped() and b.view_is_grid())
+        check("the choice is remembered", core.load_json(core.SETTINGS_FILE, {}).get("view") == "grid")
+        if ff:
+            h.pump(20, lambda: sum(1 for i in g.tiles if i in g.keys and g.keys[i] in app.thumbs.mem) >= 4)
+            made = sum(1 for i in g.tiles if i in g.keys and g.keys[i] in app.thumbs.mem)
+            check("photos and videos get thumbnails", made >= 4, made)
+            check("thumbnails are kept on disk for next time", len(list(app.thumbs.dir.glob("*.png"))) >= 4)
+        vid = next(i for i in g.order if b.rows[i]["name"] == "clip.mp4")
+        x, y = g.tiles[vid]["x"] + 30, g.tiles[vid]["y"] + 30
+        g._click(types.SimpleNamespace(x=x, y=y - g.canvas.canvasy(0), state=0))
+        h.pump(0.3)
+        check("clicking a tile selects it", [e["name"] for e in b.selected()] == ["clip.mp4"])
+        check("the selected tile is highlighted", g.canvas.itemcget(g.tiles[vid]["bg"], "fill") == kit.C["select"])
+        first = g.order[0]
+        g._click(types.SimpleNamespace(x=g.tiles[first]["x"] + 5, y=g.tiles[first]["y"] + 5 - g.canvas.canvasy(0), state=0x0001))
+        h.pump(0.2)
+        check("shift-click selects a range", len(b.selected()) == g.order.index(vid) + 1, len(b.selected()))
+        g._arrow((0, 1), types.SimpleNamespace(state=0))
+        check("arrow keys move the selection", len(b.selected()) == 1)
+        sub = next(i for i in g.order if b.rows[i]["name"] == "Sub")
+        g._double(types.SimpleNamespace(x=g.tiles[sub]["x"] + 5, y=g.tiles[sub]["y"] + 5 - g.canvas.canvasy(0)))
+        h.pump(3, lambda: b.path.endswith("Sub"))
+        check("double-clicking a folder tile opens it", b.path.endswith("Sub"), b.path)
+        b.go_back()
+        h.pump(3, lambda: b.path == str(work))
+        h.pump(0.5)
+        # sizes
+        w0 = g.metrics()[1]
+        b.set_tile("+")
+        check("bigger icons", g.metrics()[1] > w0 and b.tile.get() == "l")
+        b.set_tile("s")
+        check("small icons fit more columns", g.cols >= 4, g.cols)
+        b.set_tile("m")
+        # sort and show
+        b.set_sort("size", descending=True)
+        files = [n for n in names() if n != "Sub"]
+        sizes = [b.rows[i]["size"] for i in b.tree.get_children() if b.rows[i]["name"] != "Sub"]
+        check("sort by size, largest first", sizes == sorted(sizes, reverse=True), sizes)
+        check("folders stay first", names()[0] == "Sub")
+        b.folders_first.set(False)
+        b.render()
+        check("folders can be sorted with files", names()[0] != "Sub" or len(files) == 0)
+        b.folders_first.set(True)
+        b.set_sort("name", descending=False)
+        b.set_show("image")
+        shown = names()
+        check("Show: Photos keeps photos and folders", all(n == "Sub" or n.endswith(".jpg") for n in shown) and "notes.txt" not in shown, shown)
+        check("the grid follows the filter", len(g.tiles) == len(shown))
+        b.set_show("all")
+        check("Show: All items brings everything back", "notes.txt" in names())
+        # list again; the preview panel can be hidden
+        b.set_view("list")
+        check("list view is back in front", not b.view_is_grid() and b.tree.winfo_ismapped())
+        app.toggle_preview()
+        h.pump(0.3)
+        check("the preview panel can be hidden", not app.preview.outer.winfo_ismapped())
+        app.toggle_preview()
+        h.pump(0.3)
+        check("and shown again", app.preview.outer.winfo_ismapped())
+        check("no clipped controls with the view controls", not clipped_controls(h.root, app), "; ".join(clipped_controls(h.root, app)[:4]))
+
+        # History window
+        import datetime as _dt
+        now = _dt.datetime.now()
+        t = lambda d: (now - _dt.timedelta(days=d)).strftime("%Y-%m-%d %H:%M:%S")
+        app.history = [
+            {"time": t(0), "direction": "Phone → Mac", "src_side": "phone", "dst_side": "mac", "item": "a.mp4",
+             "from": "/sdcard/DCIM", "to": str(work), "ok": True, "size": 2_000_000, "result": "✓ Done", "is_dir": False},
+            {"time": t(0), "direction": "Phone → Mac", "src_side": "phone", "dst_side": "mac", "item": "b.zip",
+             "from": "/sdcard/Download", "to": str(work), "ok": False, "size": 9, "result": "✕ The connection to the phone was lost."},
+            {"time": t(1), "direction": "Mac → Phone", "src_side": "mac", "dst_side": "phone", "item": "c.jpg",
+             "from": str(work), "to": "/sdcard/Pictures", "ok": True, "size": 1_000_000, "result": "↷ Skipped (already there)"},
+            {"time": t(9), "direction": "Mac → Phone", "src_side": "mac", "dst_side": "phone", "item": "Album",
+             "from": str(work), "to": "/sdcard/Pictures", "ok": True, "size": 3_000_000, "result": "✓ Kept both"},
+        ]
+        app._show_history()
+        app.toggle_history()
+        h.pump(0.8)
+        tree = app.hist_tree
+        days = tree.get_children()
+        check("transfers are grouped by day", len(days) == 3 and "Today" in tree.item(days[0], "text") and "Yesterday" in tree.item(days[1], "text"),
+              [tree.item(d, "text") for d in days])
+        check("each day says how many transfers", "2 transfers" in tree.item(days[0], "text"))
+        st = app.hist_stats
+        check("summary: number of transfers", st["count"].value.cget("text") == "4")
+        check("summary: data copied counts only real copies", st["bytes"].value.cget("text") == core.fmt_size(5_000_000), st["bytes"].value.cget("text"))
+        check("summary: success rate", st["rate"].value.cget("text") == "67%", st["rate"].value.cget("text"))
+        check("summary: failed count", st["failed"].value.cget("text") == "1")
+        app.hist_scope.set("failed"); app._show_history()
+        check("Failed filter", [x["item"] for x in app.hist_rows.values()] == ["b.zip"])
+        app.hist_scope.set("to_phone"); app._show_history()
+        check("To phone filter", sorted(x["item"] for x in app.hist_rows.values()) == ["Album", "c.jpg"])
+        app.hist_scope.set("all"); app._show_history()
+        row = next(i for i, x in app.hist_rows.items() if x["item"] == "b.zip")
+        tree.selection_set(row)
+        h.pump(0.3)
+        check("details panel shows the selected transfer", app.hd_name.cget("text") == "b.zip" and "Failed" in app.hd_pill.cget("text"))
+        check("details explain why it failed", "connection" in app.hd_fields["detail"][1].cget("text"))
+        check("a failed transfer can't be located", app.hd_locate.cget("state") == "disabled" if hasattr(app.hd_locate, "cget") else True)
+        check("old folder entries get a folder icon", app._hist_kind({"item": "Album"}) == "folder")
+        check("the idle card takes no room", not app.hist_card_area.winfo_ismapped())
+        check("no clipped controls in History", not clipped_controls(app.hist_win, app), "; ".join(clipped_controls(app.hist_win, app)[:4]))
+        out = h.tmp / "export.csv"
+        import tkinter.filedialog as fd
+        real = fd.asksaveasfilename
+        fd.asksaveasfilename = lambda **k: str(out)
+        try:
+            app.export_history()
+        finally:
+            fd.asksaveasfilename = real
+        import csv as _csv
+        rows = list(_csv.reader(open(out, encoding="utf-8")))
+        check("history exports to CSV", len(rows) == 5 and rows[0][:3] == ["Date", "Time", "Name"] and rows[2][3] == "Failed", rows[:3])
+        app.toggle_history()
+    finally:
+        h.close()
+
+
 def test_reconnect(sample):
     section("Phone link drops: clear messages, frozen adb, waiting and copying again")
     import subprocess as sp
@@ -1361,6 +1503,8 @@ def main():
             test_dnd(sample)
         if run("conflicts"):
             test_conflicts(sample)
+        if run("views"):
+            test_views(sample)
         if run("reconnect"):
             test_reconnect(sample)
         if run("video"):
