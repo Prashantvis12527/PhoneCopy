@@ -20,6 +20,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -4253,7 +4254,25 @@ class App:
             self.set_status("History cleared.")
 
 
+def check_tools():
+    """`Phone Copy --check-tools`: say which adb and ffmpeg the app uses, and that they start."""
+    ok = True
+    for name, path, args in (("adb", core.ADB, ["version"]), ("ffmpeg", core.FFMPEG, ["-version"]),
+                             ("ffprobe", core.FFPROBE, ["-version"]), ("ffplay", core.FFPLAY, ["-version"])):
+        try:
+            out = subprocess.run([path, *args], capture_output=True, text=True, timeout=20)
+            first = (out.stdout or out.stderr).splitlines()[0] if (out.stdout or out.stderr) else ""
+            good = out.returncode == 0
+        except (OSError, TypeError, subprocess.TimeoutExpired) as exc:
+            first, good = str(exc), False
+        ok &= good
+        print(f"{'OK  ' if good else 'FAIL'} {name:8} {path}  ·  {first}")
+    return 0 if ok else 1
+
+
 def main():
+    if "--check-tools" in sys.argv:
+        sys.exit(check_tools())
     root = tk.Tk()
     App(root)
     root.mainloop()

@@ -6,19 +6,13 @@ Browse, preview and copy files between your Mac and an Android phone, by USB cab
 
 1. Download **Phone-Copy.dmg** from the [latest release](https://github.com/Prashantvis12527/PhoneCopy/releases/latest).
    It runs on Macs with Apple Silicon (M1 or newer) and macOS 11 or later.
-2. Open the DMG and drag **Phone Copy** into **Applications**.
-3. Install the two free tools it uses (once), in Terminal:
-
-   ```bash
-   brew install android-platform-tools ffmpeg
-   ```
-
-   (No Homebrew? Get it from [brew.sh](https://brew.sh).)
-4. Open Phone Copy. The app isn't signed with an Apple Developer ID yet, so the first time macOS says it
+2. Open the DMG and drag **Phone Copy** into **Applications**. Nothing else to install: adb and ffmpeg are
+   inside the app.
+3. Open Phone Copy. The app isn't signed with an Apple Developer ID yet, so the first time macOS says it
    can't check it. Click **Done**, then open **System Settings › Privacy & Security**, scroll down and click
    **Open Anyway** next to "Phone Copy" (on older macOS: right-click the app and choose **Open**). After that
    it opens normally.
-5. On the phone: turn on **Developer options › USB debugging**, plug in the cable and tap **Allow**. For Wi-Fi,
+4. On the phone: turn on **Developer options › USB debugging**, plug in the cable and tap **Allow**. For Wi-Fi,
    click **Wi-Fi** in the app and follow the steps.
 
 ## Run from source
@@ -103,8 +97,16 @@ Creates `dist/Phone Copy.app` (icon, bundle id `com.phonecopy.app`, light and da
 `dist/Phone-Copy.dmg` with a shortcut to Applications. Needs PyInstaller (`pip install pyinstaller`).
 Drag the app to Applications to install it.
 
-- The app looks for `adb` and `ffmpeg` in the usual places (Homebrew, Android Studio's SDK), so it works
-  when opened from Finder. They are not bundled: `brew install android-platform-tools ffmpeg`.
+- `adb`, `ffmpeg`, `ffprobe` and `ffplay` are copied into the app (`Contents/MacOS/tools`) with every library
+  they load, rewired to the copies, so the app needs nothing from Homebrew. The build takes them from the
+  Mac it runs on, so install them there first: `brew install android-platform-tools ffmpeg`.
+  `Phone Copy.app/Contents/MacOS/Phone Copy --check-tools` shows which tools the app uses
+  (`PHONECOPY_BUNDLED_ONLY=1` makes it use only the bundled ones).
+- ffmpeg always comes from the app. adb comes from the Mac when it already has one (Homebrew, Android Studio),
+  because two different adb versions keep stopping each other's background service; otherwise from the app.
+- Licences: ffmpeg is GPL-3.0-or-later and adb is Apache-2.0; their licence texts and where to get their
+  source are in `Contents/Resources/licenses` (see `packaging/THIRD_PARTY.md`).
+- Built on Apple Silicon, the app runs on Apple Silicon Macs (M1 or newer).
 - It is signed ad hoc, so it runs on the Mac that built it. If macOS blocks it on another Mac, right-click it
   and choose Open. Handing it to other people without that warning needs an Apple Developer ID certificate
   and notarization.

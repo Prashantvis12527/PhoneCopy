@@ -17,14 +17,29 @@ import signal
 import socket
 import string
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
 from pathlib import Path
 
-def find_tool(name):
-    """Find a command-line tool. Apps opened from Finder get a minimal PATH, so the usual install
-    locations (Homebrew, Android Studio's SDK) are searched too."""
+def bundled_tool(name):
+    """The copy of `name` inside the Mac app (Contents/MacOS/tools), or None when running from source."""
+    if not getattr(sys, "frozen", False):
+        return None
+    path = os.path.join(os.path.dirname(os.path.realpath(sys.executable)), "tools", name)
+    return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
+
+
+def find_tool(name, prefer_bundled=True):
+    """Find a command-line tool: the copy inside the app first, then the system's. Apps opened from Finder
+    get a minimal PATH, so the usual install locations (Homebrew, Android Studio's SDK) are searched too.
+    PHONECOPY_BUNDLED_ONLY=1 uses only the copies inside the app (for checking a build)."""
+    only = os.environ.get("PHONECOPY_BUNDLED_ONLY") == "1"
+    if (prefer_bundled or only) and bundled_tool(name):
+        return bundled_tool(name)
+    if only:
+        return None
     found = shutil.which(name)
     if found:
         return found
@@ -34,10 +49,12 @@ def find_tool(name):
         path = os.path.join(folder, name)
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
-    return None
+    return bundled_tool(name)
 
 
-ADB = os.environ.get("ADB") or find_tool("adb") or "adb"
+# A Mac that already has adb (Homebrew, Android Studio) keeps using its own: two different adb versions on one
+# Mac keep stopping each other's background service. Without one, the copy inside the app is used.
+ADB = os.environ.get("ADB") or find_tool("adb", prefer_bundled=False) or "adb"
 # adb's own "auto-connect" to phones it hears about on the network freezes the whole adb service when the
 # announced address is stale (after the phone's Wi-Fi was switched off, say): every adb command then times out.
 # The app reconnects by itself instead (see reconnect_wifi), so the adb service it starts has this switched off.
