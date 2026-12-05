@@ -1524,7 +1524,8 @@ def test_security(sample):
 
         # --- Wi-Fi window: an old announcement of the phone must not hide the help
         h = Harness("light", sample)
-        real_snap = core.BONJOUR.snapshot
+        real_snap, real_blocked = core.BONJOUR.snapshot, core.local_network_blocked
+        core.local_network_blocked = lambda *a: False
         try:
             core.BONJOUR.snapshot = lambda: {"pairing": [], "connect": [("adb-OLD-x", "192.168.1.15:45227")]}
             w = h.app.wifi
@@ -1539,7 +1540,71 @@ def test_security(sample):
                 check(f"Wi-Fi help shows despite a stale announcement ({mode})", "Can’t see the phone" in text and "192.168.1.3" in text, text)
             w.hide()
         finally:
-            core.BONJOUR.snapshot = real_snap
+            core.BONJOUR.snapshot, core.local_network_blocked = real_snap, real_blocked
+            h.close()
+
+        # --- macOS Local Network privacy: blocked apps get an instant "No route to host", even to the router
+        import errno as _errno
+        real_cc, real_gw = core.socket.create_connection, core.default_gateway
+        def refuse(err, delay=0.0):
+            def cc(*a, **k):
+                time.sleep(delay)
+                raise err
+            return cc
+        try:
+            core.default_gateway = lambda: "192.168.1.1"
+            core.socket.create_connection = refuse(OSError(_errno.EHOSTUNREACH, "No route to host"))
+            check("an instant 'No route to host' from the router means blocked", core.local_network_blocked() is True)
+            core.socket.create_connection = refuse(ConnectionRefusedError())
+            check("a router that refuses the port is reachable", core.local_network_blocked() is False)
+            core.socket.create_connection = refuse(OSError(_errno.EHOSTUNREACH, "No route to host"), 0.6)
+            check("a slow failure is a network problem, not the setting", core.local_network_blocked() is False)
+            core.socket.create_connection = refuse(TimeoutError())
+            check("a router that doesn't answer isn't reported as blocked", core.local_network_blocked() is False)
+            core.default_gateway = lambda: ""
+            check("no network at all isn't reported as blocked", core.local_network_blocked() is False)
+        finally:
+            core.socket.create_connection, core.default_gateway = real_cc, real_gw
+
+        h = Harness("light", sample)
+        real = (core.BONJOUR.snapshot, core.local_network_blocked, core.open_local_network_settings, core.restart_adb,
+                core.wifi_pair)
+        opened, state = [], {"blocked": True}
+        core.BONJOUR.snapshot = lambda: {"pairing": [], "connect": []}
+        core.local_network_blocked = lambda *a: state["blocked"]
+        core.open_local_network_settings = lambda: opened.append(1)
+        core.restart_adb = lambda: None
+        try:
+            w = h.app.wifi
+            w.net_btn.configure(command=core.open_local_network_settings)
+            w.show()
+            h.pump(1.0)
+            text = w.status.cget("text")
+            check("Wi-Fi window says macOS is blocking the app", "Local Network" in text and w.blocked, text)
+            check("…with a button to the setting", w.net_btn.cget("visible"))
+            w.net_btn.cget("command")()
+            check("the button opens Local Network settings", opened == [1])
+            w.set_mode("code" if w.mode == "qr" else "qr")
+            check("switching QR/code keeps the notice", "Local Network" in w.status.cget("text"))
+            state["blocked"] = False
+            h.pump(4.5)
+            text = w.status.cget("text")
+            check("turning the setting on clears the notice by itself", not w.blocked and not w.net_btn.cget("visible") and "can reach" in text, text)
+            w.hide()
+            # a failed pairing while blocked shows the notice instead of "wrong code"
+            state["blocked"] = False
+            w.show()
+            h.pump(0.6)
+            w.set_mode("code")
+            core.wifi_pair = lambda *a: (False, "Pairing didn't work.")
+            state["blocked"] = True
+            w._pair("192.168.1.15:4000", "123456", False)
+            h.pump(1.2)
+            check("a failed pairing while blocked explains the setting", w.blocked and "Local Network" in w.status.cget("text"), w.status.cget("text"))
+            w.hide()
+        finally:
+            (core.BONJOUR.snapshot, core.local_network_blocked, core.open_local_network_settings, core.restart_adb,
+             core.wifi_pair) = real
             h.close()
 
         # --- IPv6: some routers pass traffic between Wi-Fi devices only over IPv6

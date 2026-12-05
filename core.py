@@ -3,6 +3,7 @@
 No user-interface code lives here, so everything in this file can be tested without a window.
 """
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
@@ -902,6 +903,40 @@ def wifi_connect(address):
         if attempt == 1 and ("No route to host" in text or "failed to connect" in text):
             restart_adb()
     return False, text or "Could not connect."
+
+
+LOCAL_NETWORK_SETTINGS = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+LOCAL_NETWORK_BLOCKED = ("macOS is blocking Phone Copy from your local network, so it can’t reach the phone. "
+                         "Turn on Phone Copy in System Settings › Privacy & Security › Local Network, then try again.")
+
+
+def default_gateway():
+    """The Wi-Fi router's IPv4 address, or ""."""
+    rc, out, _ = run(["route", "-n", "get", "default"], timeout=5)
+    m = re.search(r"gateway:\s*(\d+\.\d+\.\d+\.\d+)", out) if rc == 0 else None
+    return m.group(1) if m else ""
+
+
+def local_network_blocked(gateway=None):
+    """True when macOS's Local Network privacy setting stops Phone Copy (and the adb it starts) from reaching
+    devices on the Wi-Fi. macOS then fails every connection to a local address at once with "No route to
+    host", even to the router, which is always there; a device that is really missing takes seconds to fail.
+    The first check is also what makes macOS ask the user for permission."""
+    if sys.platform != "darwin":
+        return False
+    host = default_gateway() if gateway is None else gateway
+    if not host:
+        return False
+    start = time.monotonic()
+    try:
+        with socket.create_connection((host, 80), timeout=2):
+            return False
+    except OSError as e:
+        return e.errno == errno.EHOSTUNREACH and time.monotonic() - start < 0.5
+
+
+def open_local_network_settings():
+    run(["open", LOCAL_NETWORK_SETTINGS], timeout=10)
 
 
 def wireless_phone():

@@ -13,7 +13,9 @@ Browse, preview and copy files between your Mac and an Android phone, by USB cab
    **Open Anyway** next to "Phone Copy" (on older macOS: right-click the app and choose **Open**). After that
    it opens normally.
 4. On the phone: turn on **Developer options › USB debugging**, plug in the cable and tap **Allow**. For Wi-Fi,
-   click **Wi-Fi** in the app and follow the steps.
+   click **Wi-Fi** in the app and follow the steps. When macOS asks whether Phone Copy may find devices on your
+   local network, click **Allow**. If you clicked Don't Allow, the Wi-Fi window says so and has a button to
+   **System Settings › Privacy & Security › Local Network**, where you can turn Phone Copy on.
 
 ## Run from source
 

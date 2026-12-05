@@ -2290,6 +2290,8 @@ class WifiSheet(tk.Frame):
         self.elapsed = 0.0
         self.tick_job = None
         self.found_before = False
+        self.blocked = self.checking_net = False
+        self.net_checked_at = 0.0
         self.tip_list = []
         S = C["surface"]
         outer, card_ = card(self)
@@ -2323,6 +2325,10 @@ class WifiSheet(tk.Frame):
         self.go = kit.Btn(buttons, text="Pair and connect", kind="primary", command=self.start, bg=S)
         self.go.pack(side="right")
         kit.Btn(buttons, text="Cancel", command=self.hide, bg=S).pack(side="right", padx=(0, 8))
+        self.net_btn = kit.Btn(buttons, text="Open Local Network Settings", command=core.open_local_network_settings,
+                               bg=S)
+        self.net_btn.configure(visible=False)
+        self.net_btn.pack(side="left")
         self.place(x=0, y=0, relwidth=1, relheight=1)
         self.lower()
         self.bind_all("<Escape>", lambda _e: self.hide() if self.visible else None, add="+")
@@ -2425,8 +2431,10 @@ class WifiSheet(tk.Frame):
         self.set_mode(self.app.settings.get("wifi_mode", "qr"))
         self.seg.set(self.mode)
         self._addr_note(False)
+        self._set_blocked(False)
         core.BONJOUR.start()
         self.lift()
+        self._check_net()
         serial = self.app.sides["phone"].serial
         last = self.app.settings.get("wifi_ip", "")
         if last and not self.ip.text:
@@ -2472,9 +2480,10 @@ class WifiSheet(tk.Frame):
         self.go.configure(visible=mode == "code", text="Pair and connect")
         if mode == "code":
             self.code.entry.focus_set()
-            self._say("Looking for your phone…")
+        if self.blocked:
+            self._say(core.LOCAL_NETWORK_BLOCKED, "danger")
         else:
-            self._say("Waiting for your phone to scan the code…")
+            self._say("Looking for your phone…" if mode == "code" else "Waiting for your phone to scan the code…")
 
     # ----- QR code -----
 
@@ -2549,7 +2558,10 @@ class WifiSheet(tk.Frame):
         if not self.visible:
             return
         self.elapsed += 0.7
-        if self.stage == "pair" and not self.busy:
+        if self.blocked:
+            if time.monotonic() - self.net_checked_at > 3:
+                self._check_net()            # cleared as soon as the user turns the setting on
+        elif self.stage == "pair" and not self.busy:
             snap = core.BONJOUR.snapshot()
             pairing = snap["pairing"]
             if self.mode == "qr":
@@ -2594,6 +2606,34 @@ class WifiSheet(tk.Frame):
         return (f"Can’t see the phone yet. Keep “{screen}” open on the phone, and check it is on the same Wi-Fi "
                 f"(not mobile data, a guest network or a VPN).{net}{tail}")
 
+    # ----- macOS Local Network permission -----
+
+    def _check_net(self):
+        """Ask (in the background) whether macOS lets Phone Copy reach the Wi-Fi network at all."""
+        if self.checking_net:
+            return
+        self.checking_net = True
+        gen = self.gen
+
+        def done(blocked, _err):
+            self.checking_net = False
+            self.net_checked_at = time.monotonic()
+            if self.visible and gen == self.gen and blocked is not None:
+                self._set_blocked(bool(blocked))
+        self.app.run_bg(core.local_network_blocked, done)
+
+    def _set_blocked(self, blocked):
+        was = self.blocked
+        self.blocked = blocked
+        self.net_btn.configure(visible=blocked)
+        if blocked:
+            self._say(core.LOCAL_NETWORK_BLOCKED, "danger")
+        elif was:
+            self.elapsed = 0.0
+            # an adb service started while blocked may keep failing: start a fresh one
+            self.app.run_bg(core.restart_adb, lambda _r, _e: None)
+            self._say("✓ Phone Copy can reach your Wi-Fi network now.", "success")
+
     # ----- pairing and connecting -----
 
     def start(self):
@@ -2626,7 +2666,7 @@ class WifiSheet(tk.Frame):
         def work():
             ok, message = core.wifi_pair(address, secret, any_secret)
             if not ok:
-                return {"state": "fail", "message": message}
+                return {"state": "blocked" if core.local_network_blocked() else "fail", "message": message}
             end = time.monotonic() + 9
             while time.monotonic() < end:           # let adb connect by itself, or use what Bonjour finds
                 online = core.wireless_phone()
@@ -2655,6 +2695,8 @@ class WifiSheet(tk.Frame):
             online = core.wifi_wait_online(6) if ok else None
             if online:
                 return {"state": "ok", "model": online[1], "ip": ip}
+            if core.local_network_blocked():
+                return {"state": "blocked"}
             return {"state": "portfail", "message": "Couldn’t connect with that port. Check the number at the top "
                                                     "of the Wireless debugging screen (it changes when you switch "
                                                     "Wireless debugging off and on)."}
@@ -2679,6 +2721,12 @@ class WifiSheet(tk.Frame):
             self.go.configure(visible=True, text="Connect")
             self._say("Paired. One more number needed.", "success")
             self.cport.entry.focus_set()
+        elif state == "blocked":
+            self.code.set_text("", notify=False)
+            self.net_checked_at = time.monotonic()
+            self._set_blocked(True)
+            if self.mode == "qr" and self.stage == "pair":
+                self._new_qr()              # a QR code is single-use
         elif state == "portfail":
             self._say(result["message"], "danger")
             self.cport.set_text("", notify=False)
@@ -4330,9 +4378,19 @@ def check_tools():
     return 0 if ok else 1
 
 
+def check_network():
+    """`Phone Copy --check-network`: say whether macOS lets the app reach the local network."""
+    gateway = core.default_gateway()
+    blocked = core.local_network_blocked(gateway)
+    print(f"router {gateway or 'not found'}  ·  " + ("BLOCKED by Local Network privacy" if blocked else "reachable"))
+    return 1 if blocked else 0
+
+
 def main():
     if "--check-tools" in sys.argv:
         sys.exit(check_tools())
+    if "--check-network" in sys.argv:
+        sys.exit(check_network())
     root = tk.Tk()
     App(root)
     root.mainloop()
